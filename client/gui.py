@@ -2081,7 +2081,8 @@ class FileBrowser:
 
         # Asking for a file that's already queued or downloading does nothing.
         queued = self._downloading
-        already = sum(1 for i in plan.items + plan.file_clashes if i.path in queued)
+        in_queue = [i.path for i in plan.items + plan.file_clashes if i.path in queued]
+        already = len(in_queue)
         plan.items = [i for i in plan.items if i.path not in queued]
         plan.file_clashes = [i for i in plan.file_clashes if i.path not in queued]
 
@@ -2103,7 +2104,7 @@ class FileBrowser:
         if not plan.items and not plan.dirs:
             if already:
                 self.status.set(
-                    f"{leaf_name(files[0])} is already in the queue." if already == 1
+                    f"{leaf_name(in_queue[0])} is already in the queue." if already == 1
                     else f"Those {already} file(s) are already in the queue."
                 )
             elif not plan.folder_clashes:

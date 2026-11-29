@@ -50,6 +50,10 @@ class ServerTest(unittest.TestCase):
             "STORAGE_DATA_DIR": str(self.data_dir),
             "STORAGE_LOG_DIR": str(self.data_dir / "logs"),
             "STORAGE_MAX_TOTAL_BYTES": str(self.max_total_bytes),
+            # Blank counts as unset, so limits exported in the shell don't leak in.
+            "STORAGE_MAX_FILE_BYTES": "",
+            "STORAGE_MAX_CONCURRENT_UPLOADS": "",
+            "STORAGE_UPLOAD_TIMEOUT": "",
         }
         self._saved_env = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
@@ -583,7 +587,8 @@ class ConfigTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         names = (
             "STORAGE_HOST", "STORAGE_API_KEY", "STORAGE_PORT", "STORAGE_DATA_DIR",
-            "STORAGE_LOG_DIR",
+            "STORAGE_LOG_DIR", "STORAGE_MAX_FILE_BYTES", "STORAGE_MAX_CONCURRENT_UPLOADS",
+            "STORAGE_MAX_TOTAL_BYTES", "STORAGE_UPLOAD_TIMEOUT",
         )
         self._saved_env = {k: os.environ.pop(k, None) for k in names}
         self.addCleanup(self._restore_env)
