@@ -48,7 +48,12 @@ class ServerTest(unittest.TestCase):
             "STORAGE_SERVER_CONFIG": str(Path(self._tmp.name) / "absent.toml"),
             "STORAGE_API_KEY": KEY,
             "STORAGE_DATA_DIR": str(self.data_dir),
+            "STORAGE_LOG_DIR": str(self.data_dir / "logs"),
             "STORAGE_MAX_TOTAL_BYTES": str(self.max_total_bytes),
+            # Blank counts as unset, so limits exported in the shell don't leak in.
+            "STORAGE_MAX_FILE_BYTES": "",
+            "STORAGE_MAX_CONCURRENT_UPLOADS": "",
+            "STORAGE_UPLOAD_TIMEOUT": "",
         }
         self._saved_env = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
@@ -272,6 +277,21 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(manifest.json()["files"], [])
         self.assertFalse((self.data_dir / "storage" / "x").exists())
 
+    def test_manifest_reports_the_upload_limit(self):
+        async def scenario(c):
+            return (await c.get("/manifest")).json()
+
+        self.assertEqual(self.run_client(scenario)["max_file_bytes"], self.main.config.max_file_bytes)
+
+    def test_manifest_reports_the_data_disk(self):
+        async def scenario(c):
+            return (await c.get("/manifest")).json()
+
+        disk = self.run_client(scenario)["disk"]
+        self.assertGreater(disk["total"], 0)
+        self.assertLessEqual(disk["used"], disk["total"])
+        self.assertLessEqual(disk["free"], disk["total"])
+
     # -- health count (F-014) --
 
     def test_health_counts_live_files_only(self):
@@ -282,6 +302,87 @@ class ServerTest(unittest.TestCase):
             return (await c.get("/health")).json()
 
         self.assertEqual(self.run_client(scenario)["files"], 1)
+
+    # -- issues are logged --
+
+    def test_refused_requests_are_logged_with_their_reason(self):
+        async def scenario(c):
+            await c.get("/download", params={"path": "missing"})
+            await c.get("/manifest", headers={"X-API-Key": "wrong-key-wrong-key"})
+            await c.put("/upload", params={"path": "a"}, content=b"x")  # no headers
+
+        with self.assertLogs("server", level="WARNING") as logs:
+            self.run_client(scenario)
+        out = "\n".join(logs.output)
+        self.assertIn("404 on GET /download?path=missing", out)
+        self.assertIn("401 on GET /manifest", out)
+        self.assertIn("422 on PUT /upload?path=a", out)
+        self.assertNotIn("wrong-key", out)  # headers, and so keys, are never logged
+        self.assertNotIn(KEY, out)
+
+    def test_unhandled_errors_are_logged_with_a_traceback(self):
+        def boom():
+            raise RuntimeError("manifest exploded")
+
+        self.main.db.list_all = boom
+
+        async def go():
+            transport = httpx.ASGITransport(app=self.main.app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test", headers={"X-API-Key": KEY}
+            ) as client:
+                return await client.get("/manifest")
+
+        with self.assertLogs("server", level="ERROR") as logs:
+            resp = asyncio.run(go())
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn("500 on GET /manifest", logs.output[0])
+        self.assertIn("RuntimeError: manifest exploded", logs.output[0])
+
+    # -- "All is fine" heartbeat --
+
+    def heartbeat_messages(self, during=None) -> list[str]:
+        """Run one heartbeat tick, calling ``during()`` mid-interval, and return
+        what the server logged. Collected with a plain handler rather than
+        assertLogs, which stops records reaching the root issue counter."""
+        import logging
+
+        self.main._HEARTBEAT_INTERVAL = 0.2
+        records: list[logging.LogRecord] = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        server_log = logging.getLogger("server")
+        server_log.addHandler(handler)
+        self.addCleanup(server_log.removeHandler, handler)
+
+        async def go():
+            task = asyncio.create_task(self.main._heartbeat())
+            await asyncio.sleep(0.05)
+            if during:
+                during()
+            await asyncio.sleep(0.25)
+            task.cancel()
+
+        asyncio.run(go())
+        return [r.getMessage() for r in records]
+
+    def test_heartbeat_says_all_is_fine_when_nothing_went_wrong(self):
+        self.assertEqual(self.heartbeat_messages(), ["All is fine"])
+
+    def test_heartbeat_stays_quiet_after_an_issue(self):
+        import logging
+
+        out = self.heartbeat_messages(lambda: logging.getLogger("x").warning("disk slow"))
+        self.assertNotIn("All is fine", out)
+
+    def test_heartbeat_reports_a_failed_health_check(self):
+        def boom():
+            raise RuntimeError("manifest exploded")
+
+        self.main.db.count_live = boom
+        out = self.heartbeat_messages()
+        self.assertNotIn("All is fine", out)
+        self.assertIn("manifest exploded", out[0])
 
     # -- names differing only in case (F-028) --
 
@@ -484,7 +585,11 @@ class ConfigTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        names = ("STORAGE_HOST", "STORAGE_API_KEY", "STORAGE_PORT", "STORAGE_DATA_DIR")
+        names = (
+            "STORAGE_HOST", "STORAGE_API_KEY", "STORAGE_PORT", "STORAGE_DATA_DIR",
+            "STORAGE_LOG_DIR", "STORAGE_MAX_FILE_BYTES", "STORAGE_MAX_CONCURRENT_UPLOADS",
+            "STORAGE_MAX_TOTAL_BYTES", "STORAGE_UPLOAD_TIMEOUT",
+        )
         self._saved_env = {k: os.environ.pop(k, None) for k in names}
         self.addCleanup(self._restore_env)
 
@@ -506,8 +611,77 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.host, "127.0.0.1")
         self.assertEqual(config.port, 8000)
 
+    def test_logs_default_to_a_logs_folder(self):
+        self.assertEqual(self.load("").log_dir, Path("logs").resolve())
+
+    def test_the_examples_placeholder_key_is_refused(self):
+        # F-066: long enough to pass, and published in the repo.
+        from server.config import load_config
+
+        example = Path(__file__).resolve().parent.parent / "server-config.example.toml"
+        with self.assertRaisesRegex(RuntimeError, "placeholder"):
+            load_config(example)
+
+    def test_a_port_out_of_range_is_refused(self):
+        # F-079: it passed here, then failed inside uvicorn.
+        for port in (0, 70000, -1):
+            with self.assertRaisesRegex(RuntimeError, "65535", msg=port):
+                self.load(f"port = {port}\n")
+
+    def test_every_unusable_file_is_a_config_error(self):
+        # F-078: these escaped as tracebacks, past the "not started" log line.
+        from server.config import load_config
+
+        path = Path(self._tmp.name) / "server-config.toml"
+        for raw in (b'[server]\napi_key = "\xff"\n', b'server = "x"\n', b'limits = 1\n'):
+            path.write_bytes(raw)
+            with self.assertRaises(RuntimeError, msg=raw):
+                load_config(path)
+
+    def test_a_non_finite_upload_timeout_is_refused(self):
+        # F-100: NaN passed "positive" and crashed the event loop at the first upload.
+        for value in ("nan", "inf"):
+            with self.assertRaisesRegex(RuntimeError, "upload_timeout", msg=value):
+                self.load(f"[limits]\nupload_timeout = {value}\n")
+
     def test_values_are_kept(self):
         self.assertEqual(self.load('host = "100.1.2.3"\n').host, "100.1.2.3")
+
+
+class BlobStoreTest(unittest.TestCase):
+    def test_a_failed_write_leaves_no_folders_behind(self):
+        # F-073: empty x/ stayed on disk, so a later file "x" was refused.
+        from server.storage import BlobStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = BlobStore(tmp.name)
+        with self.assertRaises(ValueError):
+            with store.staged_write("x/y/z.txt", 1.0) as fh:
+                fh.write(b"a")
+                raise ValueError("hash mismatch")
+        self.assertEqual(list(Path(tmp.name).iterdir()), [])
+        with store.staged_write("x", 1.0) as fh:
+            fh.write(b"b")
+        self.assertEqual((Path(tmp.name) / "x").read_bytes(), b"b")
+
+
+class DailyFileHandlerTest(unittest.TestCase):
+    def test_writes_to_a_dated_log_file(self):
+        import logging
+        from datetime import date
+
+        from server.logging_setup import DailyFileHandler
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        handler = DailyFileHandler(Path(tmp.name) / "logs")
+        self.addCleanup(handler.close)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        handler.emit(logging.makeLogRecord({"levelname": "ERROR", "msg": "disk full"}))
+
+        path = Path(tmp.name) / "logs" / f"{date.today().isoformat()}.log"
+        self.assertEqual(path.read_text(encoding="utf-8"), "ERROR disk full\n")
 
 
 class ManifestDBTest(unittest.TestCase):

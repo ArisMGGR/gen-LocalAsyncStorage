@@ -6,17 +6,20 @@ venv/
 env/
 
 # Secrets / local config. Only the *.example.toml templates are tracked;
-# any other config file (custom --config / STORAGE_*_CONFIG names) stays local.
+# any other TOML (config.toml, server-config.toml, custom --config /
+# STORAGE_*_CONFIG names) stays local.
 .env
 .env.*
-config*.toml
-server-config*.toml
+!.env.example
+*.toml
 !*.example.toml
 *.bak
 
 # Runtime data (server data_dir, logs, manifest DB, partial transfers)
 data/
-logs/
+logs/*
+!logs/.gitkeep
+*.log
 *.db
 *.db-journal
 *.db-wal
@@ -28,9 +31,18 @@ build/
 dist/
 *.spec
 
-# Android signing keys (build output is covered by android/.gitignore)
+# Android signing keys and their passwords (build output is covered by android/.gitignore)
 *.jks
 *.keystore
+keystore.properties
+
+# Android build outputs copied outside android/
+*.apk
+*.aab
+
+# IDE (Android Studio / JetBrains opened at the repo root)
+.idea/
+*.iml
 
 # OS junk
 .DS_Store
@@ -44,3 +56,4 @@ Thumbs.db
 tests/FINDINGS.md
 tests/LOG.md
 tests/VERIFY.md
+tests/PASSES.md

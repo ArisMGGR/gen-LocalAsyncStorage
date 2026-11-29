@@ -25,17 +25,26 @@ import errno
 import hashlib
 import logging
 import math
+import os
+import shutil
 import time
-from typing import Iterator
+from typing import AsyncIterator, Iterator
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, Response
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from common.hashing import normalize_rel_path
 from server.auth import key_matches, require_api_key
 from server.config import load_config
 from server.db import ManifestDB, fold
-from server.logging_setup import configure_logging
+from server.logging_setup import configure_logging, issues_logged
 from server.storage import BlobStore
 
 config = load_config()
@@ -90,6 +99,47 @@ _RESERVED_NAMES = frozenset(
 )
 _FORBIDDEN_CHARS = frozenset('<>:"|?*') | {chr(c) for c in range(1, 32)}
 
+# How often the server writes "All is fine" to the log while nothing has gone
+# wrong, so a quiet log file can be told apart from a server that has stopped.
+_HEARTBEAT_INTERVAL = 30 * 60  # 30 minutes
+
+
+def _check_health() -> str | None:
+    """Return what's wrong with the server's storage, or None if all is well."""
+    if not config.storage_dir.is_dir():
+        return f"storage folder {config.storage_dir} is missing"
+    try:
+        db.count_live()
+    except Exception as exc:  # noqa: BLE001 - any failure here is the finding
+        return f"manifest database can't be read ({type(exc).__name__}: {exc})"
+    return None
+
+
+async def _heartbeat() -> None:
+    """Every ``_HEARTBEAT_INTERVAL``, log "All is fine" if no warning or error
+    was logged since the last check and the storage still checks out."""
+    seen = issues_logged()
+    while True:
+        await asyncio.sleep(_HEARTBEAT_INTERVAL)
+        problem = await asyncio.to_thread(_check_health)
+        if problem is not None:
+            log.error("Health check failed: %s", problem)
+        elif issues_logged() == seen:
+            log.info("All is fine")
+        seen = issues_logged()
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    task = asyncio.create_task(_heartbeat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 # Disable the interactive API docs and OpenAPI schema: this is a private,
 # single-user service and there's no reason to advertise its surface.
 app = FastAPI(
@@ -98,7 +148,50 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=_lifespan,
 )
+
+
+def _describe(request: Request) -> str:
+    """``METHOD /path?query from client`` for a log line about a request.
+
+    Only the request line and the caller's address are logged — never headers,
+    so the API key doesn't end up in the log files.
+    """
+    target = request.url.path
+    if request.url.query:
+        target += "?" + request.url.query
+    client = request.client.host if request.client else "unknown"
+    return f"{request.method} {target} from {client}"
+
+
+# Every refused or failed request is logged with its reason, so the day's log
+# file records each issue rather than only uvicorn's bare status line. Client
+# mistakes (4xx) are warnings; the server failing (5xx) is an error. The
+# responses themselves are FastAPI's defaults, unchanged.
+@app.exception_handler(StarletteHTTPException)
+async def _log_http_error(request: Request, exc: StarletteHTTPException) -> Response:
+    level = logging.ERROR if exc.status_code >= 500 else logging.WARNING
+    log.log(level, "%d on %s: %s", exc.status_code, _describe(request), exc.detail)
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def _log_validation_error(request: Request, exc: RequestValidationError) -> Response:
+    problems = "; ".join(
+        f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg', '')}"
+        for err in exc.errors()
+    )
+    log.warning("422 on %s: %s", _describe(request), problems)
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(Exception)
+async def _log_unhandled_error(request: Request, exc: Exception) -> Response:
+    # Starlette re-raises after this so uvicorn still logs it; logging the
+    # traceback here, tied to the request, means the file has the whole story.
+    log.error("500 on %s: unhandled %s", _describe(request), type(exc).__name__, exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
 def _safe_path(path: str) -> str:
@@ -149,10 +242,22 @@ def health(x_api_key: str = Header(default="")) -> dict:
 def get_manifest() -> dict:
     # "folders" carries explicitly-created (possibly empty) folders. Older
     # clients read only "files" and ignore it, so this stays backward compatible.
+    # "max_file_bytes" lets clients refuse an oversized upload before sending it.
     return {
         "files": [e.to_dict() for e in db.list_all()],
         "folders": db.list_folders(),
+        "max_file_bytes": config.max_file_bytes,
+        "disk": _disk_usage(),
     }
+
+
+def _disk_usage() -> dict | None:
+    """Total/used/free bytes of the disk holding the data folder, or None."""
+    try:
+        usage = shutil.disk_usage(config.data_dir)
+    except OSError:
+        return None
+    return {"total": usage.total, "used": usage.used, "free": usage.free}
 
 
 @app.get("/download", dependencies=[Depends(require_api_key)])
@@ -186,6 +291,11 @@ async def upload(
     _uploads_in_flight.add(fold(rel))
     try:
         return await _receive_upload(request, rel, max_bytes, x_content_sha256, x_mtime)
+    except ClientDisconnect:
+        # A client stopping its upload isn't a server fault. The temp file is
+        # gone already and nobody is left to read this response.
+        log.info("Upload of '%s' stopped by the client", rel)
+        return Response(status_code=499)
     finally:
         _uploads_in_flight.discard(fold(rel))
 
@@ -341,6 +451,11 @@ async def _receive_upload(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=f"sha256 mismatch: sent {x_content_sha256}, computed {actual}",
                     )
+                # Off the event loop: flushing a big file can take a while, and
+                # everyone else's requests must keep moving. The name is held
+                # in _uploads_in_flight meanwhile.
+                fh.flush()
+                await asyncio.to_thread(os.fsync, fh.fileno())
 
         entry = db.upsert(rel, sha256=actual, size=size, mtime=x_mtime)
     finally:

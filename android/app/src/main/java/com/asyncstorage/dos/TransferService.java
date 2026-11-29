@@ -10,7 +10,9 @@ import android.content.pm.ServiceInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.widget.Toast;
@@ -471,6 +473,11 @@ public class TransferService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build();
         nm.notify((int) (System.nanoTime() & 0x7fffffff), n);
+        // Declining notifications is allowed, and this is the only word of a failure.
+        if (!nm.areNotificationsEnabled()) {
+            new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(getApplicationContext(), text, Toast.LENGTH_LONG).show());
+        }
     }
 
     private void startForegroundCompat(Notification n) {
@@ -537,6 +544,18 @@ public class TransferService extends Service {
         if (name == null || name.isEmpty()) name = uri.getLastPathSegment();
         if (name == null || name.isEmpty()) name = "upload-" + System.currentTimeMillis();
         return name;
+    }
+
+    /** Byte size of a content Uri, or -1 if the provider doesn't report it. */
+    public static long contentSize(Context ctx, Uri uri) {
+        try (Cursor c = ctx.getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx);
+            }
+        } catch (Exception ignore) {
+        }
+        return -1;
     }
 
     private static String baseName(String path) {

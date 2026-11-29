@@ -26,7 +26,8 @@ Long jobs run in the background, never freezing the window: downloads and
 uploads share one lane, deletes and moves another, and anything else waits in a
 queue. The **Tasks** strip shows what's running with a Stop button, and the
 **Queue** strip lists what's waiting so it can be dropped before it starts.
-Stopping a folder delete puts back whatever it already moved to Trash.
+Stopping the delete of a single folder puts back whatever it already moved to
+Trash; a delete of several items keeps what it had already moved.
 
     python -m client.gui
 
@@ -138,6 +139,23 @@ def human_size(n: int) -> str:
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} TB"
+
+
+def disk_percent(disk: dict[str, int] | None) -> float:
+    """How full the server disk is, 0–100 (0 when unknown)."""
+    if not disk or disk["total"] <= 0:
+        return 0.0
+    return min(100.0, 100.0 * disk["used"] / disk["total"])
+
+
+def disk_text(disk: dict[str, int] | None) -> str:
+    """'X used of Y (Z free)' for the server disk, or a dash when unknown."""
+    if not disk:
+        return "—"
+    return (
+        f"{human_size(disk['used'])} used of {human_size(disk['total'])}"
+        f" ({human_size(disk['free'])} free)"
+    )
 
 
 def human_speed(bytes_per_sec: float) -> str:
@@ -322,6 +340,21 @@ def free_path(path: str, taken, is_folder: bool = False) -> str:
         n += 1
 
 
+def clear_ancestors(path: str, files: set[str], taken: set[str]) -> str:
+    """``path`` with any folder on the way that is really a file numbered like
+    a folder ("Trash/report/b.txt" beside file "Trash/report" becomes
+    "Trash/report (1)/b.txt"): the server refuses anything beneath a file.
+
+    ``files`` and ``taken`` hold case-folded names (see :func:`server_names`).
+    """
+    parts = path.split("/")
+    for i in range(1, len(parts)):
+        node = "/".join(parts[:i])
+        if node.casefold() in files:
+            parts[: i] = free_path(node, taken, is_folder=True).split("/")
+    return "/".join(parts)
+
+
 def server_names(file_paths, folder_paths) -> set[str]:
     """Every path in use on the server, live files and every folder, case-folded.
 
@@ -343,13 +376,15 @@ def plan_trash(
     keep the spelling Trash already has for them (see :func:`match_case`).
     """
     taken = server_names(file_paths, folder_paths)
+    files_there = {p.casefold() for p in file_paths}
     spelling = folder_spellings(file_paths, folder_paths)
     # Trash itself is never respelt onto a user's "trash" (trash_blocker).
     spelling[TRASH.casefold()] = TRASH
     moves: list[tuple[str, str]] = []
     targets: list[tuple[str, str]] = []
     for folder in folders:
-        dst = free_path(match_case(trash_path(folder), spelling), taken, is_folder=True)
+        dst = clear_ancestors(match_case(trash_path(folder), spelling), files_there, taken)
+        dst = free_path(dst, taken, is_folder=True)
         taken.add(dst.casefold())
         learn_spelling(spelling, dst, whole=True)
         targets.append((folder, dst))
@@ -361,7 +396,8 @@ def plan_trash(
     for path in files:
         if inside and path.startswith(inside):
             continue
-        dst = free_path(match_case(trash_path(path), spelling), taken)
+        dst = clear_ancestors(match_case(trash_path(path), spelling), files_there, taken)
+        dst = free_path(dst, taken)
         taken.add(dst.casefold())
         learn_spelling(spelling, dst)
         moves.append((path, dst))
@@ -428,10 +464,12 @@ def plan_restore(
     has been taken since comes back as ``name (1).ext`` beside it, and a
     folder on the way that exists in another case is used as it is spelt."""
     taken = server_names(file_paths, folder_paths)
+    files_there = {p.casefold() for p in file_paths}
     spelling = folder_spellings(file_paths, folder_paths)
     moves: list[tuple[str, str]] = []
     for path in paths:
-        dst = free_path(match_case(trash_origin(path, origins), spelling), taken)
+        dst = clear_ancestors(match_case(trash_origin(path, origins), spelling), files_there, taken)
+        dst = free_path(dst, taken)
         taken.add(dst.casefold())
         learn_spelling(spelling, dst)
         moves.append((path, dst))
@@ -449,10 +487,13 @@ def plan_restore_folders(
     reused. ``file_paths`` should include where the batch's files are going,
     so a folder is spelt as they are."""
     spelling = folder_spellings(file_paths, folder_paths)
+    files = {p.casefold() for p in file_paths}
     out: list[tuple[str, str]] = []
     for f in folder_entries:
         if f.startswith(TRASH + "/"):
             dst = match_case(trash_origin(f, origins), spelling, whole=True)
+            # Numbered as its files are (see plan_restore) if the name is now a file.
+            dst = clear_ancestors(dst + "/-", files, files)[: -len("/-")]
             learn_spelling(spelling, dst, whole=True)
             out.append((f, dst))
     return out
@@ -496,10 +537,14 @@ def plan_selection_move(
     entry removed. *Skipped* pairs an item with why it can't go (a folder into
     itself or a descendant, or anything onto the top-level name Trash, in any
     case). A folder already sitting in ``dest`` is silently left alone.
+    ``dest`` is spelt as the server spells it (see :func:`match_case`), so a
+    typed "docs" beside folder "Docs" moves into "Docs".
     """
     moves: list[tuple[str, str]] = []
     folder_moves: list[tuple[str, str]] = []
     skipped: list[tuple[str, str]] = []
+    if dest:
+        dest = match_case(dest, folder_spellings(file_paths, folder_paths), whole=True)
 
     for path in sel_files:
         dst = leaf_name(path) if not dest else f"{dest}/{leaf_name(path)}"
@@ -578,6 +623,23 @@ def split_upload_clashes(
     return ok, clashes
 
 
+def oversized_uploads(
+    pairs: list[tuple[str, Path]], max_bytes: int | None
+) -> list[tuple[str, int]]:
+    """Return (server_path, size) for every file larger than ``max_bytes``.
+
+    ``None`` means the limit is unknown (an older server), so nothing is refused.
+    """
+    if max_bytes is None:
+        return []
+    too_big: list[tuple[str, int]] = []
+    for server_path, local_path in pairs:
+        size = local_path.stat().st_size
+        if size > max_bytes:
+            too_big.append((server_path, size))
+    return too_big
+
+
 def upload_one(
     api: StorageAPI,
     server_path: str,
@@ -585,10 +647,16 @@ def upload_one(
     progress: ProgressCB | None = None,
     cancel=None,
 ) -> None:
-    """Upload one local file to the server under ``server_path`` (streamed)."""
-    api.upload_file(
-        server_path, local_path, local_path.stat().st_mtime, progress, cancel
-    )
+    """Upload one local file to the server under ``server_path`` (streamed).
+
+    The server refuses a time before 1970 or far in the future, so a bogus one
+    falls back to now, as on the phone.
+    """
+    mtime = local_path.stat().st_mtime
+    now = time.time()
+    if not 0 < mtime <= now:
+        mtime = now
+    api.upload_file(server_path, local_path, mtime, progress, cancel)
 
 
 def upload_files(
@@ -640,6 +708,14 @@ def upload_files(
         if progress is not None:
             progress(done, total or 1)
     return uploaded, failed, False
+
+
+def typed_folder(text: str) -> str:
+    """A typed destination in the server's form ("" for the root), checked as
+    a picked one would be. Raises ValueError for an unsafe path. The leading
+    segment keeps a blank, "/" or "." legal; "..", for one, is still refused."""
+    probe = normalize_rel_path(f"_/{text.strip()}")
+    return "" if probe == "_" else probe[2:]
 
 
 def error_list(errors: list[tuple[str, str]], limit: int = 12) -> str:
@@ -753,8 +829,9 @@ def resolve_clashes(plan: DownloadPlan, choice: str) -> None:
 
 def write_target(item: PlannedDownload) -> Path:
     """Where to write ``item`` now. The name was checked when the user clicked;
-    one taken since then (while the job waited in the queue) is never
-    overwritten — the file keeps both instead."""
+    one taken since then (while the job waited in the queue, or while its
+    bytes streamed) is never overwritten — the file keeps both instead.
+    Called as the finished download is put in place."""
     dest = item.dest
     if dest.is_dir() or (dest.exists() and not item.overwrite):
         return keep_both_name(dest)
@@ -798,6 +875,7 @@ class FileBrowser:
         # Set once a job finishes so its result ("Stopped — put 12 item(s) back")
         # survives the 4s poll; cleared by the next navigation, refresh or job.
         self._quiet_status = False
+        self._closing = False  # the window is waiting for jobs to wind up
         # True while the running delete is one that undoes itself when stopped,
         # so the Stop prompt can say so.
         self._delete_rolls_back = False
@@ -1013,6 +1091,18 @@ class FileBrowser:
         self.queue_list = ttk.Frame(self.queue_panel)
         self.queue_list.pack(fill="x")
 
+        # Server disk: how full the drive holding the server's data folder is.
+        diskbar = ttk.Frame(root)
+        ttk.Label(diskbar, text="Server disk:", foreground=FG).pack(side="left")
+        self.disk_bar = ttk.Progressbar(
+            diskbar, maximum=100, mode="determinate", length=240
+        )
+        self.disk_bar.pack(side="left", padx=(8, 0))
+        self.disk_var = tk.StringVar(value="—")
+        ttk.Label(diskbar, textvariable=self.disk_var, foreground=FG).pack(
+            side="left", padx=(8, 0)
+        )
+
         self.status = tk.StringVar(value="Loading…")
         self.status_label = ttk.Label(root, textvariable=self.status, foreground=FG)
 
@@ -1024,6 +1114,8 @@ class FileBrowser:
         self.tasks_holder.pack(side="bottom", fill="x", padx=12)
         strips.pack(side="bottom", fill="x", padx=12, pady=(0, 2))
         controls.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+        # Between the location bar and the file list.
+        diskbar.pack(fill="x", padx=12, pady=(8, 0), before=self.content)
 
         self._refresh_tasks()
         self._refresh_queue()
@@ -1380,12 +1472,18 @@ class FileBrowser:
         self._folders = list(folders)
         self._normalize_cwd()
         self._render()
+        self._render_disk()
         if not self._busy and not self._quiet_status and not self._lanes_busy():
             n = len(self._files)
             here = f" in /{self._cwd}" if self._cwd else ""
             self.status.set(
                 f"{n} file{'s' if n != 1 else ''} on the server — live-updating{here}."
             )
+
+    def _render_disk(self) -> None:
+        disk = getattr(self.api, "disk", None)
+        self.disk_bar["value"] = disk_percent(disk)
+        self.disk_var.set(disk_text(disk))
 
     # -- folder navigation & rendering --
 
@@ -1398,16 +1496,19 @@ class FileBrowser:
         return any(p.startswith(prefix) for p in self._files)
 
     def _normalize_cwd(self) -> None:
-        """If the current folder vanished, climb to the nearest existing one."""
-        while self._cwd and not self._folder_exists(self._cwd):
+        """If the current folder vanished, climb to the nearest existing one.
+        Trash itself stays open: it has no entry until something is in it."""
+        while self._cwd and self._cwd != TRASH and not self._folder_exists(self._cwd):
             self._cwd = parent_folder(self._cwd)
 
     def _render(self) -> None:
         selected = set(self.tree.selection())
+        focus = self.tree.focus()
         self.tree.delete(*self.tree.get_children())
 
         if self._search:
             self._render_search(selected)
+            self._restore_focus(focus)
             return
 
         if self._in_trash():
@@ -1445,7 +1546,14 @@ class FileBrowser:
         for iid in selected:
             if self.tree.exists(iid):
                 self.tree.selection_add(iid)
+        self._restore_focus(focus)
         self._update_context_buttons()
+
+    def _restore_focus(self, iid: str) -> None:
+        """Keep the focused row across a rebuild: Shift-click extends from it,
+        and the arrow keys move from it."""
+        if iid and self.tree.exists(iid):
+            self.tree.focus(iid)
 
     def _render_search(self, selected: set) -> None:
         """Flat list of every file whose path contains the query (any folder).
@@ -1973,7 +2081,8 @@ class FileBrowser:
 
         # Asking for a file that's already queued or downloading does nothing.
         queued = self._downloading
-        already = sum(1 for i in plan.items + plan.file_clashes if i.path in queued)
+        in_queue = [i.path for i in plan.items + plan.file_clashes if i.path in queued]
+        already = len(in_queue)
         plan.items = [i for i in plan.items if i.path not in queued]
         plan.file_clashes = [i for i in plan.file_clashes if i.path not in queued]
 
@@ -1995,7 +2104,7 @@ class FileBrowser:
         if not plan.items and not plan.dirs:
             if already:
                 self.status.set(
-                    f"{leaf_name(files[0])} is already in the queue." if already == 1
+                    f"{leaf_name(in_queue[0])} is already in the queue." if already == 1
                     else f"Those {already} file(s) are already in the queue."
                 )
             elif not plan.folder_clashes:
@@ -2071,8 +2180,11 @@ class FileBrowser:
                     progress(base + sent, total_bytes or 1)
 
                 try:
+                    # The name is settled as the file is put in place, not
+                    # before it streams, so one taken meanwhile is kept.
                     self.api.download_to_file(
-                        item.path, write_target(item), cb, cancelled.is_set
+                        item.path, item.dest, cb, cancelled.is_set,
+                        place=lambda _dest, item=item: write_target(item),
                     )
                 except Cancelled:
                     stopped = True
@@ -2197,7 +2309,11 @@ class FileBrowser:
         self.api = StorageAPI(url, key)
         self.server_label_var.set(f"Files on {url}")
         self._cwd = ""
+        self._files = {}  # the old server's list, until the new one answers
+        self._folders = []
         self.search_var.set("")
+        self._render()
+        self._render_disk()
         self._set_busy(False)  # re-enable the actions now that we're configured
         if self._poll_job is None:
             self._load_initial()  # first-ever configuration → start loading + polling
@@ -2296,6 +2412,9 @@ class FileBrowser:
             folder = dir_var.get().strip()
             if not raw_url or not key:
                 err_var.set("Enter both a server URL and an API key.")
+                return
+            if not key.isascii():
+                err_var.set("That API key has characters no server key can contain.")
                 return
             # "server-laptop:8000" gains its http://, like the Windows installer.
             url = normalize_server_url(raw_url)
@@ -2398,8 +2517,12 @@ class FileBrowser:
         result: dict[str, str | None] = {"value": None}
 
         def ok() -> None:
-            v = var.get().strip().strip("/")
-            result["value"] = "" if v in ("", "(root)") else v
+            v = var.get().strip()
+            try:
+                result["value"] = "" if v == "(root)" else typed_folder(v)
+            except ValueError as exc:
+                messagebox.showerror("Invalid folder", str(exc), parent=dlg)
+                return
             dlg.destroy()
 
         def cancel() -> None:
@@ -2435,10 +2558,6 @@ class FileBrowser:
         if dest is None:
             return  # cancelled
         self._move_selection(files, folders, dest)
-
-    def _do_move_paths(self, paths: list[str], dest: str) -> None:
-        """Move plain files into ``dest`` (the drag-and-drop path)."""
-        self._move_selection(paths, [], dest)
 
     def _move_folder(self, src_folder: str, dest: str) -> None:
         """Nest a whole folder under ``dest``, keeping its own name."""
@@ -2479,6 +2598,8 @@ class FileBrowser:
                 self.status.set("Nothing to move — it's already there.")
             return
         n = len(moves)
+        count = max(n, len(folder_moves))
+        total = count + len(skipped)  # skipped items show up as errors
 
         def body(cancelled: threading.Event) -> None:
             self._ui(self._update_task, TASK_MOVE, 0, None)
@@ -2516,9 +2637,9 @@ class FileBrowser:
                     self.api.delete_folder(src)
                 except Exception as exc:
                     errors.append((src, str(exc)))
-            self._ui(self._move_done, cancelled.is_set(), "Moved", n, errors)
+            self._ui(self._move_done, cancelled.is_set(), "Moved", total, errors)
 
-        self._enqueue_op(f"Move {max(n, len(folder_moves))} item(s)", body)
+        self._enqueue_op(f"Move {count} item(s)", body)
 
     def _move_done(
         self, stopped: bool, verb: str, n: int, errors: list[tuple[str, str]]
@@ -2527,7 +2648,7 @@ class FileBrowser:
         self._finish_job(stopped, verb, n, errors)
 
     def _bulk_done(self, verb: str, n: int, errors: list[tuple[str, str]]) -> None:
-        ok = n - len(errors)
+        ok = max(0, n - len(errors))
         if errors:
             self.status.set(f"{verb} {ok} of {n}.")
             messagebox.showwarning(
@@ -2871,9 +2992,11 @@ class FileBrowser:
         if not paths and not folder_entries:
             messagebox.showinfo("Nothing selected", "Select what to delete forever.")
             return
+        # Counted as the summary afterwards counts them (see _delete_forever).
+        count = max(len(paths), len([f for f in folder_entries if f != TRASH]))
         if not messagebox.askyesno(
             "Delete forever?",
-            f"Permanently delete {len(paths)} item(s) from the server?\n\n"
+            f"Permanently delete {count} item(s) from the server?\n\n"
             "This affects every machine and cannot be undone.",
             icon="warning",
             default="no",
@@ -2884,6 +3007,8 @@ class FileBrowser:
     def _delete_forever(self, paths: list[str], folder_entries: list[str]) -> None:
         """The irreversible step: drop items from the server for good."""
         n = len(paths)
+        # Trash's own entry isn't something the user deleted.
+        count = max(n, len([f for f in folder_entries if f != TRASH]))
 
         def body(cancelled: threading.Event) -> None:
             self._ui(self._update_task, TASK_DELETE, 0, None)
@@ -2905,9 +3030,9 @@ class FileBrowser:
                         self.api.delete_folder(entry)
                     except Exception:
                         pass
-            self._ui(self._delete_done, cancelled.is_set(), "Deleted", n, errors)
+            self._ui(self._delete_done, cancelled.is_set(), "Deleted", count, errors)
 
-        self._enqueue_op(f"Delete {n} forever", body)
+        self._enqueue_op(f"Delete {count} forever", body)
 
     def _empty_trash(self) -> None:
         paths = paths_under(TRASH, self._files)
@@ -2988,6 +3113,26 @@ class FileBrowser:
                 (normalize_rel_path(f"{self._cwd}/{sp}"), lp) for sp, lp in pairs
             ]
 
+        # Refuse the whole batch up front if any file is over the server's cap,
+        # rather than streaming it only to be rejected part-way through.
+        try:
+            too_big = oversized_uploads(pairs, self.api.max_file_bytes)
+        except OSError as exc:
+            messagebox.showerror("Cannot read selection", str(exc))
+            return
+        if too_big:
+            lines = [f"• {p} ({human_size(n)})" for p, n in too_big[:12]]
+            if len(too_big) > 12:
+                lines.append(f"…and {len(too_big) - 12} more")
+            messagebox.showerror(
+                "File too large",
+                "\n".join(lines)
+                + f"\n\nThe server's limit is {human_size(self.api.max_file_bytes)}"
+                " per file. Nothing was uploaded.",
+            )
+            self.status.set("Upload blocked: file too large.")
+            return
+
         names = [server_path for server_path, _ in pairs]
         preview = "\n".join(f"• {n}" for n in names[:15])
         if len(names) > 15:
@@ -3042,6 +3187,37 @@ class FileBrowser:
                 f"Uploaded {len(uploaded)} of {total}.\n\n{error_list(failed)}",
             )
         self._poll_now(silent=True)  # show the newly uploaded files
+
+    def request_close(self) -> None:
+        """The window's close button: with jobs running, ask first, then stop
+        them and close once they've wound up, so no ``.part`` file or half-moved
+        folder stays behind. A second click stops waiting."""
+        if self._closing:
+            self._finish_close()
+            return
+        if self._lanes_busy() and not messagebox.askyesno(
+            "Stop running jobs?",
+            "Jobs are still running.\n\nStop them and close? A folder delete that's "
+            "under way is put back first.",
+            default="no",
+        ):
+            return
+        self._closing = True
+        self._transfers.close()
+        self._ops.close()
+        self.status.set("Stopping jobs — close the window again to quit now.")
+        self._close_when_idle()
+
+    def _close_when_idle(self) -> None:
+        # Polled, not joined: a job's last steps need this thread's event loop.
+        if self._lanes_busy():
+            self.root.after(100, self._close_when_idle)
+        else:
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        self.close()
+        self.root.destroy()
 
     def close(self) -> None:
         # Stop queued work and ask anything in flight to wind up, so the window
@@ -3120,7 +3296,7 @@ def main() -> int:
     root = TkinterDnD.Tk() if _HAS_DND else tk.Tk()
     _set_window_icon(root)
     app = FileBrowser(root, config, config_error=error, config_draft=draft)
-    root.protocol("WM_DELETE_WINDOW", lambda: (app.close(), root.destroy()))
+    root.protocol("WM_DELETE_WINDOW", app.request_close)
     root.mainloop()
     return 0
 

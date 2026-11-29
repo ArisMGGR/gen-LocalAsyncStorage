@@ -58,13 +58,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class MainActivity extends AppCompatActivity implements FileAdapter.Listener {
 
     private static final long POLL_MS = 4000;
+    private static final String STATE_CWD = "cwd";
+    private static final String STATE_CWD_BEFORE_TRASH = "cwd_before_trash";
 
     private Prefs prefs;
     private SafStore store;
     private StorageApi api;
+    private String connectedUrl = "";  // what api talks to, to spot a Settings change
+    private String connectedKey = "";
     private FileAdapter adapter;
 
     private TextView status;
+    private TextView diskLabel;
+    private ProgressBar diskBar;
     private TextView location;
     private EditText search;
     private ImageButton deleteBtn;
@@ -88,6 +94,8 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     // files keyed by path, rebuilt with each manifest so render() looks rows up
     // in constant time instead of scanning every file per row.
     private Map<String, FileEntry> fileIndex = new HashMap<>();
+    // The server's per-file upload cap, from the manifest; -1 = unknown.
+    private long maxFileBytes = -1;
 
     // Per-process progress panel: one bar per task type, shown only when the
     // "Tasks" strip is expanded. Each type has an independent bar so concurrent
@@ -133,8 +141,13 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     // True while the running delete is one that undoes itself when stopped, so the
     // cancel prompt can say so instead of warning that finished work is kept.
     private boolean deleteRollsBack = false;
+    // Set once a job finishes so its result survives the 4s poll; cleared by the
+    // next navigation or refresh, as on the desktop.
+    private boolean quietStatus = false;
     private boolean busy = false;
     private boolean polling = false;
+    // Manifest fetches queued or running on io; a poll skips its turn while any are.
+    private int fetchesPending = 0;
     private boolean promptedSettings = false;
     private boolean promptedFolder = false;
 
@@ -157,6 +170,11 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                 claimedDownloads = new java.util.HashSet<>(claimed == null
                         ? Collections.emptyList() : java.util.Arrays.asList(claimed));
                 refreshQueue();
+                // The finish broadcast is missed while paused, so a transfer that
+                // ended in the background clears its row here.
+                if (currentTransferId < 0 && queueLabels.length == 0 && taskActive[TASK_TRANSFER]) {
+                    finishTask(TASK_TRANSFER);
+                }
                 return;
             }
             if (i.getBooleanExtra(TransferService.P_FINISHED, false)) {
@@ -177,7 +195,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     private final Runnable pollTick = new Runnable() {
         @Override
         public void run() {
-            if (!busy) fetchManifest(false);
+            if (!busy && fetchesPending == 0) fetchManifest(false);
             if (polling) ui.postDelayed(this, POLL_MS);
         }
     };
@@ -192,6 +210,8 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         SafStore.forgetLegacyRecords(this);
 
         status = findViewById(R.id.status);
+        diskLabel = findViewById(R.id.disk_label);
+        diskBar = findViewById(R.id.disk_bar);
         location = findViewById(R.id.location);
         search = findViewById(R.id.search);
         RecyclerView list = findViewById(R.id.file_list);
@@ -267,7 +287,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
         settingsLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
-                result -> reloadConfig());
+                result -> onSettingsClosed());
         pickLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> {
@@ -295,6 +315,19 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         }
 
         reloadConfig();
+        // Android recreated this screen (e.g. it was reclaimed in the background).
+        if (savedInstanceState != null && api != null) {
+            cwd = savedInstanceState.getString(STATE_CWD, "");
+            cwdBeforeTrash = savedInstanceState.getString(STATE_CWD_BEFORE_TRASH, "");
+            render();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString(STATE_CWD, cwd);
+        out.putString(STATE_CWD_BEFORE_TRASH, cwdBeforeTrash);
     }
 
     @Override
@@ -350,7 +383,9 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             return;
         }
         promptedSettings = false;
-        api = new StorageApi(prefs.serverUrl(), prefs.apiKey());
+        connectedUrl = prefs.serverUrl();
+        connectedKey = prefs.apiKey();
+        api = new StorageApi(connectedUrl, connectedKey);
         cwd = "";
         files = new ArrayList<>();
         folders = new ArrayList<>();
@@ -364,6 +399,15 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             promptedFolder = true;
             promptFolder();
         }
+    }
+
+    /** Settings closed: reconnect only if the server changed; the view stays put otherwise. */
+    private void onSettingsClosed() {
+        if (api != null && prefs.serverUrl().equals(connectedUrl)
+                && prefs.apiKey().equals(connectedKey)) {
+            return;
+        }
+        reloadConfig();
     }
 
     private void openSettings() {
@@ -423,12 +467,17 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
     private void fetchManifest(boolean showLoading) {
         if (api == null) return;
-        if (showLoading) status.setText(R.string.loading);
+        if (showLoading) {
+            quietStatus = false;
+            status.setText(R.string.loading);
+        }
+        fetchesPending++;
         io.execute(() -> {
             StorageApi.ManifestData data;
             try {
                 data = api.fetchManifest();
             } catch (Exception ex) {
+                ui.post(() -> fetchesPending--);
                 if (showLoading) {
                     // A rejected key isn't a connection problem: say which it is.
                     boolean rejected = ex instanceof StorageApi.HttpError
@@ -444,8 +493,27 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                 if (!e.deleted) live.add(e);
             }
             List<String> fold = data.folders;
-            ui.post(() -> applyManifest(live, fold));
+            long limit = data.maxFileBytes;
+            long diskTotal = data.diskTotal, diskUsed = data.diskUsed, diskFree = data.diskFree;
+            ui.post(() -> {
+                fetchesPending--;
+                maxFileBytes = limit;
+                renderDisk(diskTotal, diskUsed, diskFree);
+                applyManifest(live, fold);
+            });
         });
+    }
+
+    /** Fill the server-disk bar; a negative total means the server didn't say. */
+    private void renderDisk(long total, long used, long free) {
+        if (total <= 0 || used < 0 || free < 0) {
+            diskLabel.setText(R.string.disk_unknown);
+            diskBar.setProgress(0);
+            return;
+        }
+        diskLabel.setText(getString(R.string.disk_usage,
+                Fmt.size(used), Fmt.size(total), Fmt.size(free)));
+        diskBar.setProgress((int) Math.min(1000, used * 1000 / total));
     }
 
     private void applyManifest(List<FileEntry> newFiles, List<String> newFolders) {
@@ -455,7 +523,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         for (FileEntry e : newFiles) fileIndex.put(e.path, e);
         normalizeCwd();
         render();
-        if (!busy) {
+        if (!busy && !quietStatus && adapter.selectedCount() == 0) {
             if (inTrash()) {
                 status.setText(R.string.in_trash_status);
             } else {
@@ -477,9 +545,12 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         return fileIndex.get(path);
     }
 
-    /** If the current folder vanished, climb to the nearest existing one. */
+    /**
+     * If the current folder vanished, climb to the nearest existing one. Trash
+     * itself stays open: it has no entry until something is in it.
+     */
     private void normalizeCwd() {
-        while (!cwd.isEmpty() && !FolderNav.exists(cwd, filePaths(), folders)) {
+        while (!cwd.isEmpty() && !cwd.equals(TRASH) && !FolderNav.exists(cwd, filePaths(), folders)) {
             cwd = FolderNav.parent(cwd);
         }
     }
@@ -770,6 +841,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     }
 
     private void navigate(String folder) {
+        quietStatus = false;
         cwd = folder;
         render();
         if (inTrash()) {
@@ -861,9 +933,13 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     private void confirmDeleteForeverFolder(String folder) {
         List<FileEntry> under = filesUnder(folder);
         List<String> folderEntries = subFolderEntries(java.util.Collections.singletonList(folder));
+        // Counted as the summary afterwards counts them (see doDeleteForever).
+        int folderCount = 0;
+        for (String f : folderEntries) if (!f.equals(TRASH)) folderCount++;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.delete_forever_title)
-                .setMessage(getString(R.string.delete_forever_msg_n, under.size()))
+                .setMessage(getString(R.string.delete_forever_msg_n,
+                        Math.max(under.size(), folderCount)))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.delete_forever, (d, w) -> doDeleteForever(under, folderEntries))
                 .show();
@@ -908,7 +984,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         String raw = destFolder == null ? "" : destFolder.trim();
         while (raw.startsWith("/")) raw = raw.substring(1);
         while (raw.endsWith("/")) raw = raw.substring(0, raw.length() - 1);
-        final String dest = raw;
+        final String dest = serverSpelling(raw);
         if (refuseMoveIntoTrash(dest)) return;
 
         final List<String[]> moves = new ArrayList<>();  // {src, dst}
@@ -950,7 +1026,8 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
         if (moves.isEmpty() && folderMoves.isEmpty() && errors.isEmpty()) return;
 
-        final int total = moves.size();
+        // Refused items are in errors already, so they count towards the total.
+        final int total = Math.max(moves.size(), folderMoves.size()) + errors.size();
         enqueueOp(getString(R.string.q_move, Math.max(total, 1)), (cancelled) -> {
             ui.post(this::startMoveBar);
             runMoves(folderMoves, moves, cancelled, errors);
@@ -976,6 +1053,17 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             return true;
         }
         return false;
+    }
+
+    /**
+     * {@code dest} with each folder spelt as the server spells it ("docs" beside
+     * folder "Docs" becomes "Docs"), as the Trash and Restore plans do: the
+     * server refuses a second spelling of a folder. Mirrors the desktop's
+     * plan_selection_move.
+     */
+    private String serverSpelling(String dest) {
+        if (dest.isEmpty()) return dest;
+        return Plans.matchCase(dest, Plans.folderSpellings(filePaths(), folders), true);
     }
 
     /**
@@ -1090,6 +1178,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
      * the folder's own name as the top level (folder A dropped on B → B/A/…).
      */
     private void doMoveFolder(String srcFolder, String dest) {
+        dest = serverSpelling(dest);
         if (refuseMoveIntoTrash(dest)) return;
         String srcPrefix = srcFolder + "/";
         String srcParent = FolderNav.parent(srcFolder);
@@ -1118,7 +1207,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             return;
         }
 
-        final int total = moves.size();
+        final int total = Math.max(moves.size(), folderMoves.size());
         enqueueOp(getString(R.string.q_move, Math.max(total, 1)), (cancelled) -> {
             ui.post(this::startMoveBar);
             List<String> errors = new ArrayList<>();
@@ -1434,7 +1523,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         String raw = destFolder == null ? "" : destFolder.trim();
         while (raw.startsWith("/")) raw = raw.substring(1);
         while (raw.endsWith("/")) raw = raw.substring(0, raw.length() - 1);
-        final String folder = raw;
+        final String folder = serverSpelling(raw);
         if (refuseMoveIntoTrash(folder)) return;
         final int total = entries.size();
 
@@ -1580,6 +1669,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     private void finishOp(boolean cancelled, int failTitleRes, int okMsgRes, int total,
                           List<String> errors) {
         if (cancelled) {
+            quietStatus = true;
             status.setText(R.string.op_cancelled);
             fetchManifest(false);
         } else {
@@ -1617,10 +1707,11 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
     private void bulkDone(int failTitleRes, int okMsgRes, int total, List<String> errors) {
         // No setBusy here — delete/move run in the background without locking the UI.
+        quietStatus = true;
         if (errors.isEmpty()) {
             status.setText(getString(okMsgRes, total));
         } else {
-            status.setText(getString(R.string.bulk_partial, total - errors.size(), total));
+            status.setText(getString(R.string.bulk_partial, Math.max(0, total - errors.size()), total));
             alert(getString(failTitleRes), errorList(errors));
         }
         fetchManifest(false);
@@ -1722,6 +1813,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         final int total = trashed.size();
         if (total == 0) {  // nothing had been moved yet
             ui.post(() -> {
+                quietStatus = true;
                 status.setText(R.string.op_cancelled);
                 fetchManifest(false);
             });
@@ -1743,6 +1835,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         final int failed = errors.size();
         ui.post(() -> {
             endMoveBar();
+            quietStatus = true;
             if (failed == 0) {
                 status.setText(getString(R.string.cancelled_restored_n, total));
             } else {
@@ -1851,9 +1944,13 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             Toast.makeText(this, R.string.select_first, Toast.LENGTH_SHORT).show();
             return;
         }
+        // Counted as the summary afterwards counts them (see doDeleteForever).
+        int folderCount = 0;
+        for (String f : folderEntries) if (!f.equals(TRASH)) folderCount++;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.delete_forever_title)
-                .setMessage(getString(R.string.delete_forever_msg_n, items.size()))
+                .setMessage(getString(R.string.delete_forever_msg_n,
+                        Math.max(items.size(), folderCount)))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.delete_forever, (d, w) -> doDeleteForever(items, folderEntries))
                 .show();
@@ -1861,7 +1958,11 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
     /** Permanently delete items from the server (the irreversible step). */
     private void doDeleteForever(List<FileEntry> items, List<String> folderEntries) {
-        final int total = items.size();
+        final int files = items.size();
+        // Trash's own entry isn't something the user deleted.
+        int folderCount = 0;
+        for (String f : folderEntries) if (!f.equals(TRASH)) folderCount++;
+        final int total = Math.max(files, folderCount);
         enqueueOp(getString(R.string.q_forever, total), (cancelled) -> {
             ui.post(this::startDeleteBar);
             List<String> errors = new ArrayList<>();
@@ -1874,7 +1975,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                 } catch (Exception ex) {
                     errors.add(e.path + ": " + ex.getMessage());
                 }
-                postDeleteProgress(lastPct, ++done, total);
+                postDeleteProgress(lastPct, ++done, files);
             }
             if (!cancelled.get()) {
                 for (String f : folderEntries) {
@@ -1960,6 +2061,29 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
         List<String> names = new ArrayList<>();
         for (Uri u : uris) names.add(displayName(u));
+
+        // Refuse the whole batch up front if any file is over the server's cap,
+        // rather than copying and streaming it only to be rejected.
+        if (maxFileBytes >= 0) {
+            StringBuilder tooBig = new StringBuilder();
+            int over = 0;
+            for (int k = 0; k < uris.size(); k++) {
+                long size = TransferService.contentSize(this, uris.get(k));
+                if (size > maxFileBytes) {
+                    if (over++ < 12) {
+                        tooBig.append("• ").append(names.get(k))
+                                .append(" (").append(Fmt.size(size)).append(")\n");
+                    }
+                }
+            }
+            if (over > 0) {
+                if (over > 12) tooBig.append("…and ").append(over - 12).append(" more\n");
+                tooBig.append("\n").append(getString(R.string.too_large_msg, Fmt.size(maxFileBytes)));
+                alert(getString(R.string.too_large_title), tooBig.toString());
+                status.setText(R.string.upload_blocked_too_large);
+                return;
+            }
+        }
 
         // Uploads never replace anything: a name already used in this folder is
         // refused, and the rest go ahead.
@@ -2088,6 +2212,16 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             }
             return true;
         }
+        if (id == R.id.menu_download_folder) {
+            // As the desktop's Settings does, and locked as it is: a queued
+            // download's clash answers were given for the folder it was asked in.
+            if (currentTransferId >= 0 || queueLabels.length > 0) {
+                Toast.makeText(this, R.string.settings_locked, Toast.LENGTH_LONG).show();
+            } else {
+                launchFolderPicker();
+            }
+            return true;
+        }
         if (id == R.id.menu_download) {
             if (!busy) downloadSelected();
             return true;
@@ -2122,6 +2256,12 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
     }
 
     private void alert(String title, String message) {
+        // A background op can outlive the Activity; a dialog then can crash it,
+        // so say it in a toast instead of losing the error.
+        if (isFinishing() || isDestroyed()) {
+            Toast.makeText(getApplicationContext(), title + ": " + message, Toast.LENGTH_LONG).show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(message)

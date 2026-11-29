@@ -5,8 +5,8 @@ request. All methods raise on non-2xx responses so the app can surface errors
 clearly; :func:`describe_error` turns one into a short message for the user.
 
 :meth:`upload_file` / :meth:`download_to_file` stream to and from disk in
-chunks, report progress, and don't impose a read/write timeout, so multi-GB
-transfers neither exhaust memory nor time out mid-flight.
+chunks, report progress, and time out only on silence, never on total length,
+so multi-GB transfers neither exhaust memory nor get cut off mid-flight.
 """
 
 from __future__ import annotations
@@ -23,6 +23,10 @@ from common.hashing import FileEntry, sha256_file
 
 # Chunk size for streamed transfers. 1 MiB keeps memory flat on huge files.
 _CHUNK = 1024 * 1024
+
+# How long an upload waits for the server's answer once its body is sent: the
+# server still has to flush a file of up to many GB to disk.
+_UPLOAD_ANSWER_TIMEOUT = 300.0
 
 # Progress callback: (bytes_transferred_so_far, total_bytes). total may be 0 when
 # unknown.
@@ -64,11 +68,21 @@ class StorageAPI:
             headers={"X-API-Key": api_key},
             timeout=timeout,
         )
-        # For big streamed transfers, keep the connect/pool timeout but let data
-        # flow without a read/write deadline (a slow-but-steady multi-GB upload
-        # must not be killed). The server has its own idle timeout to drop truly
-        # stalled connections.
-        self._transfer_timeout = httpx.Timeout(timeout, read=None, write=None)
+        # These limit each read, not the whole transfer, so a slow-but-steady
+        # multi-GB file is never killed, while a stalled one fails instead of
+        # hanging past Stop. An upload's write has no limit: it blocks while the
+        # server has every upload slot in use, and the server's own idle timeout
+        # drops one that stalls.
+        self._download_timeout = httpx.Timeout(timeout)
+        self._upload_timeout = httpx.Timeout(
+            timeout, read=max(timeout, _UPLOAD_ANSWER_TIMEOUT), write=None
+        )
+        # The server's per-file upload cap, learned from the manifest; None until
+        # fetched, or when an older server doesn't report it.
+        self.max_file_bytes: int | None = None
+        # The server disk's {"total", "used", "free"} bytes, also from the
+        # manifest; None until fetched or when the server doesn't report it.
+        self.disk: dict[str, int] | None = None
 
     @staticmethod
     def _check(r: httpx.Response) -> None:
@@ -106,6 +120,13 @@ class StorageAPI:
         data = r.json()
         files = [FileEntry.from_dict(d) for d in data.get("files", [])]
         folders = [str(p) for p in data.get("folders", [])]
+        limit = data.get("max_file_bytes")
+        self.max_file_bytes = int(limit) if limit is not None else None
+        disk = data.get("disk")
+        self.disk = (
+            {k: int(disk[k]) for k in ("total", "used", "free")}
+            if isinstance(disk, dict) else None
+        )
         return files, folders
 
     def upload_file(
@@ -154,7 +175,7 @@ class StorageAPI:
                 # generator body with no Content-Length).
                 "Content-Length": str(total),
             },
-            timeout=self._transfer_timeout,
+            timeout=self._upload_timeout,
         )
         # Surface the server's reason, e.g. "a file named 'x' already exists".
         self._check(r)
@@ -166,7 +187,8 @@ class StorageAPI:
         dest_path: Path,
         progress: ProgressCB | None = None,
         cancel: CancelCB | None = None,
-    ) -> None:
+        place: Callable[[Path], Path] | None = None,
+    ) -> Path:
         """Stream a remote file to ``dest_path`` atomically, verifying its hash.
 
         Writes to a uniquely named ``.part`` temp file beside it (never one that
@@ -175,21 +197,27 @@ class StorageAPI:
         ``cancel()`` is polled between chunks: when it returns True the download
         stops with :class:`Cancelled` and the partial file is removed, so a
         stopped transfer never leaves a half-written copy behind.
+
+        ``place(dest_path)``, if given, picks the final path at the moment the
+        file is put in place (in the same folder), so a name taken while the
+        bytes streamed can still be avoided. Returns the path written.
         """
         with self._client.stream(
             "GET",
             "/download",
             params={"path": path},
-            timeout=self._transfer_timeout,
+            timeout=self._download_timeout,
         ) as r:
-            r.raise_for_status()
+            if r.is_error:
+                r.read()  # a streamed body must be read before its detail can be
+            self._check(r)
             sha = r.headers.get("X-Content-SHA256", "")
             mtime = float(r.headers.get("X-Mtime", "0"))
             total = int(r.headers.get("Content-Length", "0") or 0)
 
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(
-                dir=dest_path.parent, prefix=f".{dest_path.name}.", suffix=".part"
+                dir=dest_path.parent, prefix=".download-", suffix=".part"
             )
             hasher = hashlib.sha256()
             received = 0
@@ -205,6 +233,8 @@ class StorageAPI:
                             progress(received, total)
                 if sha and hasher.hexdigest() != sha:
                     raise ValueError("content hash mismatch")
+                if place is not None:
+                    dest_path = place(dest_path)
                 os.replace(tmp, dest_path)
             except BaseException:
                 if os.path.exists(tmp):
@@ -212,10 +242,11 @@ class StorageAPI:
                 raise
         if mtime:
             os.utime(dest_path, (mtime, mtime))
+        return dest_path
 
     def delete(self, path: str) -> None:
         r = self._client.post("/delete", params={"path": path})
-        r.raise_for_status()
+        self._check(r)
 
     def move(self, src: str, dst: str) -> FileEntry | None:
         """Move/rename a file on the server from ``src`` to ``dst``."""

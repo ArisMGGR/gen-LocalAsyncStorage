@@ -7,6 +7,7 @@ environment variable, or defaults to ``./config.toml``. See
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import tomllib
@@ -85,6 +86,9 @@ def save_config(
     )
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(content, encoding="utf-8")
+    # It holds the API key. No-op on Windows, where the user's folder is private.
+    with contextlib.suppress(OSError):
+        os.chmod(cfg_path, 0o600)
     return cfg_path
 
 
@@ -99,7 +103,7 @@ def read_config_draft(path: str | Path | None = None) -> ClientConfig | None:
     try:
         with open(cfg_path, "rb") as fh:
             raw = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
     server = raw.get("server") or {}
     client = raw.get("client") or {}
@@ -120,14 +124,22 @@ def load_config(path: str | Path | None = None) -> ClientConfig:
             f"or set STORAGE_CLIENT_CONFIG to its location."
         )
 
-    with open(cfg_path, "rb") as fh:
-        raw = tomllib.load(fh)
+    try:
+        with open(cfg_path, "rb") as fh:
+            raw = tomllib.load(fh)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise RuntimeError(f"Could not read config file {cfg_path}: {exc}") from exc
 
-    server = raw.get("server", {})
+    server = raw.get("server") or {}
+    client = raw.get("client") or {}
+    if not isinstance(server, dict) or not isinstance(client, dict):
+        raise RuntimeError(f"[server] and [client] in {cfg_path} must be tables")
     raw_url = str(server.get("url", "")).strip()
     api_key = str(server.get("api_key", "")).strip()
     if not raw_url or not api_key:
         raise RuntimeError("config must set [server].url and [server].api_key")
+    if not api_key.isascii():
+        raise RuntimeError("[server].api_key has characters an HTTP header can't carry")
     server_url = normalize_server_url(raw_url)
     if server_url is None:
         raise RuntimeError(
@@ -135,7 +147,7 @@ def load_config(path: str | Path | None = None) -> ClientConfig:
             "e.g. http://server-laptop:8000"
         )
 
-    download_dir = str(raw.get("client", {}).get("download_dir", "")).strip()
+    download_dir = str(client.get("download_dir", "")).strip()
     return ClientConfig(
         server_url=server_url, api_key=api_key, download_dir=download_dir
     )

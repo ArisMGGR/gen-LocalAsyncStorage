@@ -29,7 +29,7 @@ Settings and their environment-variable overrides:
     [server].port      / STORAGE_PORT
         Bind port. Default: 8000.
     [server].log_dir   / STORAGE_LOG_DIR
-        Directory for per-day log files (YYYY-MM-DD.txt). Default: <data_dir>/logs.
+        Directory for per-day log files (YYYY-MM-DD.log). Default: ./logs
     [limits].max_file_bytes           / STORAGE_MAX_FILE_BYTES
         Largest upload accepted, in bytes. Default: 10 GiB. Guards against
         unbounded uploads.
@@ -46,6 +46,7 @@ Settings and their environment-variable overrides:
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass
@@ -72,6 +73,13 @@ _DEFAULT_UPLOAD_TIMEOUT = 60.0
 # generator in the docs produces ~43 chars, so this only catches weak keys set
 # by hand. Guards against footguns, not a substitute for a random key.
 _MIN_API_KEY_LEN = 16
+
+# The placeholder in server-config.example.toml. It's long enough to pass the
+# length check, but it is public, so a copied example must not start a server.
+_EXAMPLE_API_KEY = "PASTE_A_LONG_RANDOM_KEY_HERE"
+
+# Where per-day log files go when log_dir isn't set.
+DEFAULT_LOG_DIR = "./logs"
 
 # Where the config file is looked for when no explicit path is given.
 _DEFAULT_CONFIG_FILENAME = "server-config.toml"
@@ -120,7 +128,7 @@ def _load_file(path: Path) -> dict[str, Any]:
     try:
         with open(path, "rb") as fh:
             return tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise RuntimeError(f"Could not read config file {path}: {exc}") from exc
 
 
@@ -147,6 +155,8 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
     raw = _load_file(cfg_path)
     server = raw.get("server", {}) or {}
     limits = raw.get("limits", {}) or {}
+    if not isinstance(server, dict) or not isinstance(limits, dict):
+        raise RuntimeError(f"[server] and [limits] in {cfg_path} must be tables")
 
     api_key = str(_resolve("STORAGE_API_KEY", server, "api_key", "")).strip()
     if not api_key:
@@ -155,6 +165,12 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
             f"({cfg_path}) — copy {_DEFAULT_CONFIG_FILENAME.replace('.toml', '.example.toml')} "
             "to get started — or set the STORAGE_API_KEY environment variable. "
             "Generate one with: "
+            "python -c \"import secrets; print(secrets.token_urlsafe(32))\""
+        )
+    if api_key == _EXAMPLE_API_KEY:
+        raise RuntimeError(
+            f"[server].api_key in {cfg_path} is still the example's placeholder. "
+            "Generate a key with: "
             "python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
     if len(api_key) < _MIN_API_KEY_LEN:
@@ -171,18 +187,20 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
     )
     host = str(_resolve("STORAGE_HOST", server, "host", "127.0.0.1"))
 
-    # Per-day log files default to a "logs" folder inside the data directory, so
-    # all runtime state (files, manifest, logs) lives together unless overridden.
-    log_dir_val = _resolve("STORAGE_LOG_DIR", server, "log_dir", None)
-    if log_dir_val:
-        log_dir = Path(str(log_dir_val)).expanduser().resolve()
-    else:
-        log_dir = data_dir / "logs"
+    # Per-day log files go to a "logs" folder next to where the server is
+    # started (the checkout, under the systemd unit) unless overridden.
+    log_dir = (
+        Path(str(_resolve("STORAGE_LOG_DIR", server, "log_dir", DEFAULT_LOG_DIR)))
+        .expanduser()
+        .resolve()
+    )
 
     try:
         port = int(_resolve("STORAGE_PORT", server, "port", 8000))
     except (TypeError, ValueError):
         raise RuntimeError("port must be an integer")
+    if not 1 <= port <= 65535:
+        raise RuntimeError("port must be from 1 to 65535")
 
     try:
         max_file_bytes = int(
@@ -228,7 +246,7 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
         )
     except (TypeError, ValueError):
         raise RuntimeError("upload_timeout must be a number")
-    if upload_timeout <= 0:
+    if not math.isfinite(upload_timeout) or upload_timeout <= 0:
         raise RuntimeError("upload_timeout must be a positive number of seconds")
 
     return ServerConfig(

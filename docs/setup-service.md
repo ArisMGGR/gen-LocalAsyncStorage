@@ -1,8 +1,8 @@
 # Run the server as a service (systemd)
 
 On the Server Laptop you'll usually want the storage server running in the
-background — started at boot, restarted if it crashes — just like your other
-bots (e.g. `server_YtWatchlistbot`). On Linux that's a **systemd service**, and
+background — started at boot, restarted if it crashes — just like any other
+background service. On Linux that's a **systemd service**, and
 this repo ships a ready-to-edit unit: [`async-storage-bot.service`](../async-storage-bot.service).
 
 It runs as **your own login user**, and reads every setting (the API key, bind
@@ -105,12 +105,12 @@ curl -s http://HOST:PORT/health                # -> {"status":"ok"}
 Use the `host` and `port` from `server-config.toml`: a server bound to your
 Tailscale IP doesn't answer on `127.0.0.1`. (For `0.0.0.0`, use `127.0.0.1`.)
 
-The server also writes a **per-day log file** to `log_dir` (default
-`<data_dir>/logs`), one `YYYY-MM-DD.txt` per day, so you have a persistent record
-alongside `journalctl`:
+The server also writes a **per-day log file** to `log_dir` (default `./logs`
+in the checkout), one `YYYY-MM-DD.log` per day, so you have a persistent record
+of every issue alongside `journalctl`:
 
 ```bash
-tail -f "$(grep -oP 'data_dir\s*=\s*"\K[^"]+' server-config.toml)/logs/$(date +%F).txt"
+tail -f "logs/$(date +%F).log"
 ```
 
 ## Managing the service

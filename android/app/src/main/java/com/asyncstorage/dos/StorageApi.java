@@ -7,7 +7,6 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -22,8 +21,9 @@ import java.util.List;
  * Talks to the Async Storage DOS server over HTTP using only the platform
  * HttpURLConnection + org.json (no third-party libraries).
  *
- * Transfers use a read timeout of 0 (infinite) so a slow multi-GB upload or
- * download isn't killed mid-flight; the server keeps its own idle timeout.
+ * Read timeouts limit each read, not the whole transfer, so a slow multi-GB
+ * upload or download isn't killed mid-flight, while a stalled one fails instead
+ * of hanging past Stop.
  */
 public class StorageApi {
     /** Progress across a single transfer. total may be <= 0 when unknown. */
@@ -51,6 +51,11 @@ public class StorageApi {
     }
 
     private static final int CONNECT_TIMEOUT_MS = 15000;
+    // As on the desktop: a socket that stalls must not hold a thread forever.
+    private static final int READ_TIMEOUT_MS = 60000;
+    // How long an upload waits for the answer once its body is sent: the server
+    // still has to flush a file of up to many GB to disk.
+    private static final int UPLOAD_ANSWER_TIMEOUT_MS = 300000;
     private static final int BUF = 1 << 16;
 
     private final String baseUrl;
@@ -65,6 +70,7 @@ public class StorageApi {
         HttpURLConnection c = (HttpURLConnection) new URL(urlStr).openConnection();
         c.setRequestMethod(method);
         c.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        c.setReadTimeout(READ_TIMEOUT_MS);
         c.setRequestProperty("X-API-Key", apiKey);
         return c;
     }
@@ -123,32 +129,24 @@ public class StorageApi {
         }
     }
 
-    /** GET /health — returns the file count, or -1 if the key was rejected. */
-    public int health() throws Exception {
-        HttpURLConnection c = open("GET", baseUrl + "/health");
-        try {
-            if (c.getResponseCode() / 100 != 2) throw httpError(c);
-            JSONObject o = new JSONObject(readBody(c.getInputStream()));
-            return o.has("files") ? o.getInt("files") : -1;
-        } finally {
-            c.disconnect();
-        }
-    }
-
     /** Files (live and tombstoned) plus explicitly-created folders. */
     public static class ManifestData {
         public final List<FileEntry> files;
         public final List<String> folders;
+        /** Server's per-file upload cap in bytes; -1 when an older server omits it. */
+        public final long maxFileBytes;
+        /** The server disk's total/used/free bytes; all -1 when the server omits them. */
+        public final long diskTotal, diskUsed, diskFree;
 
-        public ManifestData(List<FileEntry> files, List<String> folders) {
+        public ManifestData(List<FileEntry> files, List<String> folders, long maxFileBytes,
+                            long diskTotal, long diskUsed, long diskFree) {
             this.files = files;
             this.folders = folders;
+            this.maxFileBytes = maxFileBytes;
+            this.diskTotal = diskTotal;
+            this.diskUsed = diskUsed;
+            this.diskFree = diskFree;
         }
-    }
-
-    /** GET /manifest — every live-or-tombstoned file the server knows. */
-    public List<FileEntry> getManifest() throws Exception {
-        return fetchManifest().files;
     }
 
     /** GET /manifest — files and folders in one request. */
@@ -170,58 +168,11 @@ public class StorageApi {
                     if (!f.isEmpty()) folders.add(f);
                 }
             }
-            return new ManifestData(files, folders);
-        } finally {
-            c.disconnect();
-        }
-    }
-
-    /**
-     * GET /download — stream to dest atomically, verifying the sha256 header.
-     * Writes to a .part temp then renames; sets the file mtime from X-Mtime.
-     */
-    public void downloadToFile(String path, File dest, ProgressListener progress) throws Exception {
-        HttpURLConnection c = open("GET", baseUrl + "/download?path=" + enc(path));
-        c.setReadTimeout(0);
-        try {
-            if (c.getResponseCode() / 100 != 2) throw httpError(c);
-            String sha = c.getHeaderField("X-Content-SHA256");
-            double mtime = parseDouble(c.getHeaderField("X-Mtime"), 0);
-            long total = c.getContentLengthLong();
-
-            File parent = dest.getParentFile();
-            if (parent != null) parent.mkdirs();
-            File tmp = new File(dest.getAbsolutePath() + ".part");
-
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            long received = 0;
-            try (InputStream in = new BufferedInputStream(c.getInputStream());
-                 OutputStream out = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[BUF];
-                int n;
-                while ((n = in.read(buf)) >= 0) {
-                    out.write(buf, 0, n);
-                    md.update(buf, 0, n);
-                    received += n;
-                    if (progress != null) progress.onProgress(received, total);
-                }
-            } catch (Exception e) {
-                tmp.delete();
-                throw e;
-            }
-
-            if (sha != null && !sha.isEmpty() && !Hashing.hex(md.digest()).equals(sha)) {
-                tmp.delete();
-                throw new IOException("content hash mismatch");
-            }
-            if (!tmp.renameTo(dest)) {
-                // renameTo can fail across some filesystems; fall back to copy.
-                copy(tmp, dest);
-                tmp.delete();
-            }
-            if (mtime > 0) {
-                dest.setLastModified((long) (mtime * 1000));
-            }
+            JSONObject disk = o.optJSONObject("disk");  // older servers omit this
+            return new ManifestData(files, folders, o.optLong("max_file_bytes", -1),
+                    disk == null ? -1 : disk.optLong("total", -1),
+                    disk == null ? -1 : disk.optLong("used", -1),
+                    disk == null ? -1 : disk.optLong("free", -1));
         } finally {
             c.disconnect();
         }
@@ -229,14 +180,13 @@ public class StorageApi {
 
     /**
      * GET /download — stream into the given output stream, verifying the sha256
-     * header, and return the verified sha. Used when the destination is a SAF
+     * header, and return the verified sha. The destination is a SAF
      * DocumentFile (no java.io.File available). The caller owns/closes the stream
      * and is responsible for deleting the target on failure.
      */
     public String downloadToStream(String path, OutputStream out, ProgressListener progress,
                                    CancelSignal cancel) throws Exception {
         HttpURLConnection c = open("GET", baseUrl + "/download?path=" + enc(path));
-        c.setReadTimeout(0);
         try {
             if (c.getResponseCode() / 100 != 2) throw httpError(c);
             String sha = c.getHeaderField("X-Content-SHA256");
@@ -273,7 +223,7 @@ public class StorageApi {
                            ProgressListener progress, CancelSignal cancel) throws Exception {
         long size = local.length();
         HttpURLConnection c = open("PUT", baseUrl + "/upload?path=" + enc(path));
-        c.setReadTimeout(0);
+        c.setReadTimeout(UPLOAD_ANSWER_TIMEOUT_MS);
         c.setDoOutput(true);
         c.setFixedLengthStreamingMode(size);
         c.setRequestProperty("X-Content-SHA256", sha);
@@ -318,22 +268,4 @@ public class StorageApi {
         postEmpty(baseUrl + "/folder/delete?path=" + enc(path));
     }
 
-    private static double parseDouble(String s, double dflt) {
-        try {
-            return s == null ? dflt : Double.parseDouble(s);
-        } catch (NumberFormatException e) {
-            return dflt;
-        }
-    }
-
-    private static void copy(File from, File to) throws IOException {
-        try (InputStream in = new FileInputStream(from);
-             OutputStream out = new FileOutputStream(to)) {
-            byte[] buf = new byte[BUF];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                out.write(buf, 0, n);
-            }
-        }
-    }
 }
