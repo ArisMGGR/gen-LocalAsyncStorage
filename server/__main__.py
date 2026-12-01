@@ -14,7 +14,13 @@ from pathlib import Path
 
 import uvicorn
 
-from server.config import DEFAULT_LOG_DIR, default_config_path, load_config
+from server.config import (
+    DEFAULT_LOG_DIR,
+    _load_file,
+    _resolve,
+    default_config_path,
+    load_config,
+)
 from server.logging_setup import configure_logging
 
 
@@ -39,9 +45,15 @@ def main() -> None:
     try:
         config = load_config()
     except RuntimeError as exc:
-        # A bad config means no log_dir to read, so record why the server
-        # didn't start in the default logs folder, then exit.
-        configure_logging(Path(os.environ.get("STORAGE_LOG_DIR") or DEFAULT_LOG_DIR))
+        # Record why the server didn't start in the log_dir the file asks for
+        # (when it can still be read), else the default logs folder, then exit.
+        try:
+            table = _load_file(default_config_path()).get("server")
+        except RuntimeError:
+            table = None
+        if not isinstance(table, dict):
+            table = {}
+        configure_logging(Path(str(_resolve("STORAGE_LOG_DIR", table, "log_dir", DEFAULT_LOG_DIR))).expanduser())
         log.error("Server not started: %s", exc)
         raise SystemExit(1)
 

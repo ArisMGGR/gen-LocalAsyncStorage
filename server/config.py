@@ -173,6 +173,9 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
             "Generate a key with: "
             "python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
+    if not api_key.isascii():
+        # No client can send it: an HTTP header carries ASCII only.
+        raise RuntimeError("[server].api_key has characters an HTTP header can't carry")
     if len(api_key) < _MIN_API_KEY_LEN:
         raise RuntimeError(
             f"API key is too short ({len(api_key)} chars); use at least "

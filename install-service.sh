@@ -361,6 +361,12 @@ fi
 if [ "$C_API_KEY" = "PASTE_A_LONG_RANDOM_KEY_HERE" ]; then
   C_API_KEY=""
 fi
+# So does a key no HTTP header can carry: the server refuses it.
+if [ -n "$C_API_KEY" ] \
+   && ! K="$C_API_KEY" "$PYTHON" -c 'import os, sys; sys.exit(not os.environ["K"].isascii())'; then
+  say "    The current API key has characters an HTTP header can't carry; enter a new one below."
+  C_API_KEY=""
+fi
 
 # =============================================================================
 step 3 "Settings"
@@ -400,6 +406,9 @@ if [ "$ASK_SETTINGS" -eq 1 ]; then
         break
       elif [ "${#key}" -lt 16 ]; then
         say "    That key is only ${#key} characters; the server needs at least 16. Try again."
+      elif ! K="$key" "$PYTHON" -c 'import os, sys; sys.exit(not os.environ["K"].isascii())'; then
+        # Through the environment, as below, so the key never shows in `ps`.
+        say "    That key has characters an HTTP header can't carry, so the server refuses it. Try again."
       else
         C_API_KEY="$key"; KEY_SOURCE="pasted"
         break
