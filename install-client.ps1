@@ -219,8 +219,17 @@ function Read-ApiKey([string]$Current) {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }
         if (-not $key) {
-            if ($Current) { return $Current }
-            Say '    The API key is required.'
+            if ($Current -and $Current -notmatch '[^\x00-\x7F]') { return $Current }
+            if ($Current) {
+                Say '    The current API key has characters no server key can contain. Enter a new one.'
+            } else {
+                Say '    The API key is required.'
+            }
+            continue
+        }
+        # As the app's Settings: an HTTP header can't carry anything else.
+        if ($key -match '[^\x00-\x7F]') {
+            Say '    That API key has characters no server key can contain. Try again.'
             continue
         }
         if ($key.Length -lt 16) {
