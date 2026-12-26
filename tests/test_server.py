@@ -54,6 +54,7 @@ class ServerTest(unittest.TestCase):
             "STORAGE_MAX_FILE_BYTES": "",
             "STORAGE_MAX_CONCURRENT_UPLOADS": "",
             "STORAGE_UPLOAD_TIMEOUT": "",
+            "STORAGE_REQUIRE_EXISTING_DATA": "",
         }
         self._saved_env = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
@@ -589,6 +590,7 @@ class ConfigTest(unittest.TestCase):
             "STORAGE_HOST", "STORAGE_API_KEY", "STORAGE_PORT", "STORAGE_DATA_DIR",
             "STORAGE_LOG_DIR", "STORAGE_MAX_FILE_BYTES", "STORAGE_MAX_CONCURRENT_UPLOADS",
             "STORAGE_MAX_TOTAL_BYTES", "STORAGE_UPLOAD_TIMEOUT",
+            "STORAGE_REQUIRE_EXISTING_DATA",
         )
         self._saved_env = {k: os.environ.pop(k, None) for k in names}
         self.addCleanup(self._restore_env)
@@ -643,6 +645,30 @@ class ConfigTest(unittest.TestCase):
         for value in ("nan", "inf"):
             with self.assertRaisesRegex(RuntimeError, "upload_timeout", msg=value):
                 self.load(f"[limits]\nupload_timeout = {value}\n")
+
+    def test_required_data_must_be_there(self):
+        # An unmounted drive leaves a missing folder, or an empty mount point.
+        data = Path(self._tmp.name) / "drive" / "data"
+        table = f"data_dir = '{data}'\nrequire_existing_data = true\n"
+        with self.assertRaisesRegex(RuntimeError, "drive connected"):
+            self.load(table)
+        self.assertFalse(data.exists())  # nothing made in the drive's place
+        data.mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, "drive connected"):
+            self.load(table)
+        (data / "manifest.db").touch()
+        self.assertEqual(self.load(table).data_dir, data.resolve())
+
+    def test_missing_data_is_fine_unless_required(self):
+        table = f"data_dir = '{Path(self._tmp.name) / 'new'}'\n"
+        self.load(table)
+        self.load(table + "require_existing_data = false\n")
+        with self.assertRaisesRegex(RuntimeError, "true or false"):
+            self.load(table + 'require_existing_data = "maybe"\n')
+        os.environ["STORAGE_REQUIRE_EXISTING_DATA"] = "true"
+        self.addCleanup(os.environ.pop, "STORAGE_REQUIRE_EXISTING_DATA", None)
+        with self.assertRaisesRegex(RuntimeError, "drive connected"):
+            self.load(table)
 
     def test_values_are_kept(self):
         self.assertEqual(self.load('host = "100.1.2.3"\n').host, "100.1.2.3")

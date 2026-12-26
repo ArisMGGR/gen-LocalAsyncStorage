@@ -22,6 +22,10 @@ Settings and their environment-variable overrides:
         Required. The shared secret clients present in the X-API-Key header.
     [server].data_dir  / STORAGE_DATA_DIR
         Files and manifest DB location. Default: ./data
+    [server].require_existing_data / STORAGE_REQUIRE_EXISTING_DATA
+        Refuse to start unless data_dir already holds a manifest DB. Default:
+        false. Turn it on when data_dir is on a drive that may not be mounted,
+        so the server never starts an empty store in the drive's place.
     [server].host      / STORAGE_HOST
         Bind address. Default: 127.0.0.1 (loopback). Set it to a Tailscale/LAN
         IP to expose the server there; avoid 0.0.0.0 unless every interface is
@@ -96,6 +100,7 @@ class ServerConfig:
     max_concurrent_uploads: int
     max_total_bytes: int
     upload_timeout: float
+    require_existing_data: bool = False
 
     @property
     def storage_dir(self) -> Path:
@@ -150,6 +155,18 @@ def _resolve(env_name: str, table: dict[str, Any], key: str, default: Any) -> An
     return default
 
 
+def _parse_bool(value: Any, name: str) -> bool:
+    """A TOML boolean, or the text an environment variable holds for one."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} must be true or false")
+
+
 def load_config(path: str | Path | None = None) -> ServerConfig:
     cfg_path = Path(path).expanduser() if path else default_config_path()
     raw = _load_file(cfg_path)
@@ -188,6 +205,19 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
         .expanduser()
         .resolve()
     )
+    require_existing_data = _parse_bool(
+        _resolve("STORAGE_REQUIRE_EXISTING_DATA", server, "require_existing_data", False),
+        "require_existing_data",
+    )
+    # Checked here, before anything creates data_dir: with its drive unmounted,
+    # the path is a missing or empty folder on the internal disk. os.path.isfile
+    # also answers False, rather than raising, for a drive that can't be read.
+    if require_existing_data and not os.path.isfile(data_dir / "manifest.db"):
+        raise RuntimeError(
+            f"no manifest.db in the data folder {data_dir}. Is its drive connected and "
+            "mounted? (To start an empty store there on purpose, set "
+            "[server].require_existing_data to false.)"
+        )
     host = str(_resolve("STORAGE_HOST", server, "host", "127.0.0.1"))
 
     # Per-day log files go to a "logs" folder next to where the server is
@@ -262,4 +292,5 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
         max_concurrent_uploads=max_concurrent_uploads,
         max_total_bytes=max_total_bytes,
         upload_timeout=upload_timeout,
+        require_existing_data=require_existing_data,
     )

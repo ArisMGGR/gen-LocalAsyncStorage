@@ -59,6 +59,7 @@ commented version):
 [server]
 api_key = "<the-key-you-generated>"   # required, min 16 chars
 data_dir = "./data"                    # files + manifest DB (created automatically)
+require_existing_data = false          # true = don't start if data_dir's drive is missing
 host = "127.0.0.1"                      # loopback by default; see Binding below
 port = 8000
 # log_dir = "./logs"                   # optional; defaults to ./logs
@@ -92,7 +93,8 @@ a traceback, config errors that stop it starting) — to a **per-day log file** 
 working under the service. A new file is started automatically at midnight.
 
 Every setting can also be overridden by its environment variable
-(`STORAGE_API_KEY`, `STORAGE_DATA_DIR`, `STORAGE_HOST`, `STORAGE_PORT`,
+(`STORAGE_API_KEY`, `STORAGE_DATA_DIR`, `STORAGE_REQUIRE_EXISTING_DATA`,
+`STORAGE_HOST`, `STORAGE_PORT`,
 `STORAGE_LOG_DIR`, `STORAGE_MAX_FILE_BYTES`, `STORAGE_MAX_CONCURRENT_UPLOADS`,
 `STORAGE_MAX_TOTAL_BYTES`, `STORAGE_UPLOAD_TIMEOUT`), which takes precedence over
 the file — handy for a one-off run or for keeping the key out of the file in a
@@ -141,6 +143,12 @@ sudo cp async-storage-bot.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now async-storage-bot.service
 ```
+
+To move the stored files and database to another folder, such as an external
+drive, run **`./move-data.sh /mnt/mydrive/async-data`**. It copies and checks
+everything, updates the config, and makes the server refuse to start (rather
+than start empty) while the drive is missing. See
+[Moving the data](docs/setup-service.md#moving-the-data-to-another-drive).
 
 To remove it later, run **`./uninstall-service.sh`** — it stops and disables the
 service and deletes the unit, then asks (defaulting to *no*) whether to also

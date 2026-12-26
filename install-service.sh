@@ -174,7 +174,9 @@ def absolute(v):
     return str(p if p.is_absolute() else (base / p).resolve())
 data_dir = s.get("data_dir") or "./data"
 log_dir = s.get("log_dir") or ""
+require = str(s.get("require_existing_data", False)).strip().lower()
 vals = {
+    "C_REQUIRE_DATA": "true" if require in ("true", "1", "yes", "on") else "false",
     "C_API_KEY": s.get("api_key", ""),
     "C_HOST": s.get("host", "127.0.0.1"),
     "C_PORT": s.get("port", 8000),
@@ -201,7 +203,7 @@ load_config_vars() {  # $1 = config file, $2 = folder its relative paths are bas
 # Defaults for a brand-new install.
 C_API_KEY=""; C_HOST=""; C_PORT=8000
 C_DATA_DIR_RAW="./data"; C_DATA_DIR="$SCRIPT_DIR/data"
-C_LOG_DIR_RAW=""; C_LOG_DIR=""
+C_LOG_DIR_RAW=""; C_LOG_DIR=""; C_REQUIRE_DATA=false
 C_MAX_FILE=$((10 * 1024 * 1024 * 1024)); C_MAX_CONC=4; C_MAX_TOTAL=0; C_TIMEOUT=60
 
 # =============================================================================
@@ -293,6 +295,9 @@ if [ -n "$OLD_CFG" ]; then
   say "    Importing settings from $OLD_CFG"
 
   OLD_DATA="$C_DATA_DIR"
+  if [ "$C_REQUIRE_DATA" = "true" ] && ! as_user test -f "$OLD_DATA/manifest.db"; then
+    die "no stored files at $OLD_DATA, and that install requires them. Connect and mount its drive, then re-run."
+  fi
   if [ ! -e "$OLD_DATA/manifest.db" ] && [ ! -d "$OLD_DATA/storage" ]; then
     say "    No stored files at $OLD_DATA — nothing to bring over."
     C_DATA_DIR_RAW="./data"; C_DATA_DIR="$SCRIPT_DIR/data"
@@ -445,7 +450,17 @@ if [ "$ASK_SETTINGS" -eq 1 ]; then
 
   # --- Data folder (already decided when importing stored files)
   if [ "$DATA_ACTION" = "none" ] && [ -z "$OLD_CFG" ]; then
+    prev_data="$C_DATA_DIR_RAW"
     ask C_DATA_DIR_RAW "Folder for the stored files and database" "$C_DATA_DIR_RAW"
+    # A newly chosen folder with no manifest yet is a first start there, which
+    # require_existing_data would refuse.
+    if [ "$C_DATA_DIR_RAW" != "$prev_data" ]; then
+      as_user test -f "${C_DATA_DIR_RAW/#\~/$TARGET_HOME}/manifest.db" || C_REQUIRE_DATA=false
+      if as_user test -f "$C_DATA_DIR/manifest.db"; then
+        say "    ! Only the setting changes: the files in $C_DATA_DIR stay there."
+        say "      To move them too, keep the current folder here and run ./move-data.sh later."
+      fi
+    fi
   fi
 
   # --- Limits
@@ -559,6 +574,7 @@ if [ "$WRITE_CONFIG" -eq 1 ]; then
   say "==> Writing $CONFIG"
   # Values go through the environment, not argv, so the key never shows in `ps`.
   CFG_API_KEY="$C_API_KEY" CFG_HOST="$C_HOST" CFG_PORT="$C_PORT" \
+  CFG_REQUIRE_DATA="$C_REQUIRE_DATA" \
   CFG_DATA_DIR="$C_DATA_DIR_RAW" CFG_LOG_DIR="$C_LOG_DIR_RAW" \
   CFG_MAX_FILE="$C_MAX_FILE" CFG_MAX_CONC="$C_MAX_CONC" \
   CFG_MAX_TOTAL="$C_MAX_TOTAL" CFG_TIMEOUT="$C_TIMEOUT" \
@@ -574,6 +590,7 @@ def q(s):  # TOML basic string
 settings = {
     "api_key": q(e["CFG_API_KEY"]),
     "data_dir": q(e["CFG_DATA_DIR"]),
+    "require_existing_data": e["CFG_REQUIRE_DATA"],
     "host": q(e["CFG_HOST"]),
     "port": e["CFG_PORT"],
     "max_file_bytes": e["CFG_MAX_FILE"],

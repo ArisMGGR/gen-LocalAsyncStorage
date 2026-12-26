@@ -16,6 +16,12 @@ api_key = "PASTE_A_LONG_RANDOM_KEY_HERE"
 # Use an absolute path when running as a service (e.g. /var/lib/async-storage-bot).
 data_dir = "./data"
 
+# Refuse to start unless data_dir already holds a manifest DB. Set it to true
+# when data_dir is on an external drive: otherwise, with the drive unplugged, the
+# server would start an empty store in its place. Leave it false for a first
+# start. move-data.sh turns it on for you.
+require_existing_data = false
+
 # Bind address. 127.0.0.1 (the default) is loopback only — reachable just from
 # this machine. To reach it from other machines over Tailscale, set this to the
 # server's Tailscale IP (its 100.x.y.z address). Only use "0.0.0.0" if every

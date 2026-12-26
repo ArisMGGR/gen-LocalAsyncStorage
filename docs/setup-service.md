@@ -124,6 +124,32 @@ sudo systemctl disable async-storage-bot.service   # stop starting at boot
 The server re-reads the config file only at startup, so **restart the service
 after changing `server-config.toml`**.
 
+## Moving the data to another drive
+
+With the drive mounted, run this from your checkout, giving a new folder on it:
+
+```bash
+./move-data.sh /mnt/mydrive/async-data
+```
+
+It stops the service, copies `storage/` and `manifest.db`, checks every copied
+file against the original, sets `data_dir` in `server-config.toml` (the old file
+is saved as `.bak`), and starts the service again. If a step fails, the server
+goes back to the old folder. At the end it offers to delete the old copy,
+**defaulting to no**. Clients need no changes.
+
+It also sets `require_existing_data = true`: the server then refuses to start
+unless `manifest.db` is in the data folder, so an unplugged drive can't leave you
+with an empty store on the internal disk. The service retries every 5 seconds and
+comes up by itself once the drive is mounted. If you moved the data by hand, set
+it yourself.
+
+- Mount the drive at boot (e.g. in `/etc/fstab`, with the `nofail` option). A
+  drive your desktop mounts is only there after you log in.
+- The service's user must be able to write to it.
+- Format it as ext4 or exFAT: FAT32 can't hold files of 4 GiB or more.
+- Stop the service before unplugging it. The check runs only at startup.
+
 ## Uninstalling
 
 Run the bundled uninstaller from your checkout:
