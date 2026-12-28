@@ -340,18 +340,25 @@ def free_path(path: str, taken, is_folder: bool = False) -> str:
         n += 1
 
 
-def clear_ancestors(path: str, files: set[str], taken: set[str]) -> str:
+def clear_ancestors(
+    path: str, files: set[str], taken: set[str], spelling: dict[str, str] | None = None
+) -> str:
     """``path`` with any folder on the way that is really a file numbered like
     a folder ("Trash/report/b.txt" beside file "Trash/report" becomes
     "Trash/report (1)/b.txt"): the server refuses anything beneath a file.
 
     ``files`` and ``taken`` hold case-folded names (see :func:`server_names`).
+    A numbered folder is recorded in ``spelling``, if given, so the rest of a
+    batch goes into it too (see :func:`match_case`).
     """
     parts = path.split("/")
     for i in range(1, len(parts)):
         node = "/".join(parts[:i])
         if node.casefold() in files:
-            parts[: i] = free_path(node, taken, is_folder=True).split("/")
+            free = free_path(node, taken, is_folder=True)
+            if spelling is not None:
+                spelling[node.casefold()] = free
+            parts[: i] = free.split("/")
     return "/".join(parts)
 
 
@@ -383,22 +390,27 @@ def plan_trash(
     moves: list[tuple[str, str]] = []
     targets: list[tuple[str, str]] = []
     for folder in folders:
-        dst = clear_ancestors(match_case(trash_path(folder), spelling), files_there, taken)
+        dst = match_case(trash_path(folder), spelling)
+        dst = clear_ancestors(dst, files_there, taken, spelling)
         dst = free_path(dst, taken, is_folder=True)
-        taken.add(dst.casefold())
+        # The rest of the batch must fit around it, as in plan_restore.
+        taken |= server_names([], all_folders([dst + "/-"], []))
         learn_spelling(spelling, dst, whole=True)
         targets.append((folder, dst))
         for path in paths_under(folder, file_paths):
             moved = dst + path[len(folder):]
-            taken.add(moved.casefold())
+            taken |= server_names([moved], [])
+            files_there.add(moved.casefold())
             moves.append((path, moved))
     inside = tuple(f + "/" for f in folders)
     for path in files:
         if inside and path.startswith(inside):
             continue
-        dst = clear_ancestors(match_case(trash_path(path), spelling), files_there, taken)
+        dst = match_case(trash_path(path), spelling)
+        dst = clear_ancestors(dst, files_there, taken, spelling)
         dst = free_path(dst, taken)
-        taken.add(dst.casefold())
+        taken |= server_names([dst], [])
+        files_there.add(dst.casefold())
         learn_spelling(spelling, dst)
         moves.append((path, dst))
     return moves, targets
@@ -468,9 +480,12 @@ def plan_restore(
     spelling = folder_spellings(file_paths, folder_paths)
     moves: list[tuple[str, str]] = []
     for path in paths:
-        dst = clear_ancestors(match_case(trash_origin(path, origins), spelling), files_there, taken)
+        dst = match_case(trash_origin(path, origins), spelling)
+        dst = clear_ancestors(dst, files_there, taken, spelling)
         dst = free_path(dst, taken)
-        taken.add(dst.casefold())
+        # The rest of the batch must fit around this file and its folders.
+        taken |= server_names([dst], [])
+        files_there.add(dst.casefold())
         learn_spelling(spelling, dst)
         moves.append((path, dst))
     return moves
@@ -494,6 +509,8 @@ def plan_restore_folders(
             dst = match_case(trash_origin(f, origins), spelling, whole=True)
             # Numbered as its files are (see plan_restore) if the name is now a file.
             dst = clear_ancestors(dst + "/-", files, files)[: -len("/-")]
+            # That name may be a folder already, in another case: reuse it.
+            dst = match_case(dst, spelling, whole=True)
             learn_spelling(spelling, dst, whole=True)
             out.append((f, dst))
     return out
@@ -810,17 +827,33 @@ def plan_downloads(
     return plan
 
 
+def _same_file(a: Path, b: Path | None) -> bool:
+    """True if two paths name one existing file."""
+    try:
+        return b is not None and a.samefile(b)
+    except OSError:
+        return False
+
+
 def resolve_clashes(plan: DownloadPlan, choice: str) -> None:
     """Apply the user's answer — "overwrite", "keep" or "skip" — to every clash."""
     clashes, plan.file_clashes = plan.file_clashes, []
     if choice == "skip":
         return
     taken = {item.dest for item in plan.items} | set(plan.dirs)
+    replaced: dict[str, Path] = {}
     for item in clashes:
         # Two clashing files with one name can't both overwrite it: the second
-        # keeps both instead.
-        if choice == "overwrite" and item.dest not in taken:
+        # keeps both instead. On macOS "a.txt" and "A.txt" are different paths
+        # to one file, so the disk is asked.
+        key = str(item.dest).casefold()
+        if (
+            choice == "overwrite"
+            and item.dest not in taken
+            and not _same_file(item.dest, replaced.get(key))
+        ):
             item.overwrite = True
+            replaced[key] = item.dest
         else:
             item.dest = keep_both_name(item.dest, taken)
         taken.add(item.dest)
@@ -891,6 +924,7 @@ class FileBrowser:
         self._folders: list[str] = []
         self._search = ""  # non-empty → show a flat list of matching files
         self._press: dict | None = None   # pending click/drag start info
+        self._action_ran = False          # the last click ran an action cell
         self._drag: dict | None = None     # active drag-to-move state
         self._drag_ghost: tk.Toplevel | None = None  # floating label under the cursor
 
@@ -1714,7 +1748,9 @@ class FileBrowser:
     # -- clicks --
 
     def _on_double(self, event) -> None:
-        if self._busy:
+        # The first click already ran an action cell; the row under the pointer
+        # now is whatever took its place.
+        if self._busy or self._action_ran:
             return
         iid = self.tree.identify_row(event.y)
         if not iid:
@@ -1734,6 +1770,7 @@ class FileBrowser:
         # Record where the press landed and which files a drag would carry. The
         # selection is read here, before Tk's default handler may collapse a
         # multi-selection to the single pressed row.
+        self._action_ran = False
         if self._busy:
             self._press = None
             return
@@ -1896,6 +1933,7 @@ class FileBrowser:
         iid = press["iid"]
         if not iid or self.tree.identify_row(event.y) != iid:
             return
+        self._action_ran = True
         if iid == "up":
             self._navigate(parent_folder(self._cwd))
         elif iid.startswith("dir:"):
@@ -2452,14 +2490,15 @@ class FileBrowser:
     def _new_folder(self) -> None:
         if self._busy:
             return
-        where = f"/{self._cwd}" if self._cwd else "/ (root)"
+        parent = self._cwd  # a poll can change it while the question is open
+        where = f"/{parent}" if parent else "/ (root)"
         name = simpledialog.askstring(
             "New folder", f"Name of the new folder inside {where}:", parent=self.root
         )
         if not name:
             return
         try:
-            rel = normalize_rel_path(f"{self._cwd}/{name}" if self._cwd else name)
+            rel = normalize_rel_path(f"{parent}/{name}" if parent else name)
         except Exception as exc:
             messagebox.showerror("Invalid name", str(exc))
             return

@@ -230,7 +230,7 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
 
     try:
         port = int(_resolve("STORAGE_PORT", server, "port", 8000))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: infinity
         raise RuntimeError("port must be an integer")
     if not 1 <= port <= 65535:
         raise RuntimeError("port must be from 1 to 65535")
@@ -241,7 +241,7 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
                 "STORAGE_MAX_FILE_BYTES", limits, "max_file_bytes", _DEFAULT_MAX_FILE_BYTES
             )
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise RuntimeError("max_file_bytes must be an integer")
     if max_file_bytes <= 0:
         raise RuntimeError("max_file_bytes must be a positive integer")
@@ -255,7 +255,7 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
                 _DEFAULT_MAX_CONCURRENT_UPLOADS,
             )
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise RuntimeError("max_concurrent_uploads must be an integer")
     if max_concurrent_uploads <= 0:
         raise RuntimeError("max_concurrent_uploads must be a positive integer")
@@ -266,7 +266,7 @@ def load_config(path: str | Path | None = None) -> ServerConfig:
                 "STORAGE_MAX_TOTAL_BYTES", limits, "max_total_bytes", _DEFAULT_MAX_TOTAL_BYTES
             )
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise RuntimeError("max_total_bytes must be an integer")
     if max_total_bytes < 0:
         raise RuntimeError("max_total_bytes must be zero (unlimited) or positive")

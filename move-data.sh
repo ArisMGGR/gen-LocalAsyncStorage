@@ -10,8 +10,10 @@
 # again. It also sets require_existing_data, so the server refuses to start
 # (instead of starting empty) while the drive is missing.
 #
-# If anything fails, the server goes back to the old folder. The old files are
-# only deleted at the very end, if you say so.
+# If anything fails, the server goes back to the old folder. Once the copy is
+# checked and the config updated, only a server that can't start there undoes the
+# move; a missed password or a closed window doesn't. The old files are only
+# deleted at the very end, if you say so.
 #
 # Run it from the checkout the service runs from, as your normal login user (it
 # calls sudo itself, only for the steps that need it).
@@ -42,7 +44,7 @@ confirm() {  # confirm "Question" Y|N — succeeds on yes
 human() { numfmt --to=iec-i --suffix=B "$1" 2>/dev/null || printf '%s bytes' "$1"; }
 
 case "${1:-}" in
-  -h|--help) sed -n '3,18s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 0 ;;
+  -h|--help) sed -n '3,19s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 0 ;;
 esac
 [ $# -le 1 ] || die "give one folder (in quotes if it has spaces): ./move-data.sh /mnt/mydrive/async-data"
 
@@ -95,6 +97,20 @@ as_user() {
 }
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# sudo forgets the password during a long copy, and gives up if nobody answers
+# its prompt in time. Wait here for as long as it takes, then let it ask. Fails
+# only when nobody can answer any more (the window was closed).
+wait_for_sudo() {
+  [ "$(id -u)" -ne 0 ] || return 0
+  # -v as well: sudoers may allow only some commands, and not "true".
+  if sudo -n true 2>/dev/null || sudo -n -v 2>/dev/null; then return 0; fi
+  while true; do
+    read -r -p "    Your password is needed to continue. Press Enter when you're ready: " _ || return 1
+    if sudo -v; then return 0; fi
+    say "    That didn't work. Nothing is lost; try again."
+  done
 }
 
 PYTHON="$SCRIPT_DIR/venv/bin/python"
@@ -211,13 +227,19 @@ if [ "$SAME_DISK" -eq 1 ]; then
   say "      already on). If you meant an external drive, it isn't mounted there."
   confirm "Use this folder anyway?" N || { say "Stopped. Nothing was changed."; exit 0; }
 fi
-say "    The server is offline until the copy is done and checked."
+say "    The server is offline until the copy is done and checked. Come back then: it"
+say "    may need your password again to start."
+if [ -n "${SSH_CONNECTION:-}" ] && [ -z "${TMUX:-}${STY:-}" ]; then
+  say "    ! You're connected over SSH: if the connection drops, the copy is cancelled."
+  say "      To avoid that, answer n, run 'tmux', and start this again inside it."
+fi
 confirm "Go ahead?" Y || { say "Stopped. Nothing was changed."; exit 0; }
 
 # --- Undo, for anything that stops the script part-way ------------------------
 WAS_ACTIVE=0      # the service was running, so start it again
 COPYING=0         # NEW holds an unfinished copy
-SWITCHED=0        # the config points at NEW
+SWITCHED=0        # the config points (or is being pointed) at NEW
+COMMITTED=0       # copy checked and config updated: nothing left but to start
 NEW_EXISTED=0; [ -d "$NEW" ] && NEW_EXISTED=1
 
 # Delete only what this script copies, never anything else in the folder.
@@ -235,6 +257,13 @@ undo() {
   [ "$code" -eq 0 ] && exit 0
   set +e
   echo >&2
+  if [ "$COMMITTED" -eq 1 ]; then
+    say "The files were moved to $NEW, and the config points there," >&2
+    say "but the script stopped before it saw the server running. Start it with:" >&2
+    say "    sudo systemctl start $SERVICE_NAME" >&2
+    say "The old copy is still in $OLD. Check your files from a client before deleting it." >&2
+    exit "$code"
+  fi
   if [ "$SWITCHED" -eq 1 ]; then
     say "==> Going back to the old folder" >&2
     [ "$HAVE_SERVICE" -eq 1 ] && as_root systemctl stop "$SERVICE_NAME"
@@ -248,10 +277,21 @@ undo() {
   fi
   if [ "$WAS_ACTIVE" -eq 1 ]; then
     say "==> Starting the server again" >&2
-    as_root systemctl start "$SERVICE_NAME"
+    # Everything is back in place, so this may be interrupted.
+    trap 'echo >&2; not_moved stopped; exit "$code"' INT TERM HUP
+    if ! { wait_for_sudo && as_root systemctl start "$SERVICE_NAME"; }; then
+      not_moved stopped
+      exit "$code"
+    fi
+  fi
+  not_moved
+  exit "$code"
+}
+not_moved() {  # $1 = "stopped" if the server couldn't be started again
+  if [ "${1:-}" = "stopped" ]; then
+    say "    ! The server is still stopped: sudo systemctl start $SERVICE_NAME" >&2
   fi
   say "The move did not happen. Your files are still in $OLD." >&2
-  exit "$code"
 }
 trap undo EXIT
 trap 'exit 130' INT
@@ -284,6 +324,11 @@ PY
 
 # --- Copy and check -----------------------------------------------------------
 say "==> Copying (this can take a while)"
+# Checked again before COPYING is set: undo deletes the copy, which must never be
+# files that turned up in NEW since (say, a drive mounted there meanwhile).
+if as_user test -d "$NEW" && [ -n "$(as_user ls -A -- "$NEW")" ]; then
+  die "$NEW isn't empty any more. Give a new folder, e.g. $NEW/async-data"
+fi
 COPYING=1
 as_user "$PYTHON" - "$OLD" "$NEW" <<'PY' || exit 1
 import contextlib, errno, hashlib, os, pathlib, sqlite3, sys, time
@@ -386,6 +431,7 @@ except KeyboardInterrupt:
 PY
 
 # --- Point the config at the new folder ---------------------------------------
+[ "$(id -un)" = "$TARGET_USER" ] || wait_for_sudo   # as_user goes through sudo then
 say "==> Updating $CONFIG"
 as_user cp -p -- "$CONFIG" "$CONFIG.bak"
 # Set first: a config half-way through the switch is restored all the same.
@@ -441,6 +487,8 @@ except BaseException:
     raise
 PY
 
+COMMITTED=1
+
 # --- Start and check ----------------------------------------------------------
 if [ "$WAS_ACTIVE" -eq 0 ]; then
   trap - EXIT INT TERM HUP
@@ -451,6 +499,7 @@ if [ "$WAS_ACTIVE" -eq 0 ]; then
 fi
 
 say "==> Starting $SERVICE_NAME"
+wait_for_sudo
 as_root systemctl start "$SERVICE_NAME"
 healthy=0
 for _ in $(seq 1 15); do
@@ -459,9 +508,14 @@ for _ in $(seq 1 15); do
   fi
   sleep 1
 done
-if [ "$healthy" -eq 0 ] && ! systemctl is-active --quiet "$SERVICE_NAME"; then
+# A server that fails at every start counts as active for a moment each time
+# systemd restarts it, so a restart since the start above means it failed too.
+restarts="$(systemctl show -p NRestarts --value "$SERVICE_NAME" 2>/dev/null || true)"
+if [ "$healthy" -eq 0 ] \
+  && { [ "${restarts:-0}" -gt 0 ] || ! systemctl is-active --quiet "$SERVICE_NAME"; }; then
   say "✗ The server doesn't start with the new folder. Recent logs:" >&2
   as_root journalctl -u "$SERVICE_NAME" -n 20 --no-pager >&2 || true
+  COMMITTED=0
   exit 1   # undo goes back to the old folder
 fi
 # From here on the server may be taking uploads into the new folder, so going

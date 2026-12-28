@@ -62,10 +62,18 @@ public class TransferService extends Service {
     public static final String Q_LABELS = "q_labels";
     public static final String Q_IDS = "q_ids";
     public static final String Q_CURRENT_ID = "q_current_id";   // id of the running transfer, or -1
-    public static final String Q_CLAIMED = "q_claimed";         // server paths queued or downloading
     public static final String ACTION_CANCEL_QUEUED = "com.asyncstorage.dos.CANCEL_QUEUED";
     public static final String ACTION_QUERY_QUEUE = "com.asyncstorage.dos.QUERY_QUEUE";
     public static final String EXTRA_ID = "id";
+
+    // Download requests waiting to be picked up by onStartCommand, and the paths
+    // queued or downloading. Kept in memory (Activity and service share a process):
+    // Android limits an Intent to about 1 MB, a few thousand paths.
+    private static final String EXTRA_HANDOFF = "handoff";
+    private static final AtomicInteger handoffIds = new AtomicInteger(0);
+    private static final java.util.Map<Integer, Intent> handoffs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile java.util.Set<String> claimedNow = java.util.Collections.emptySet();
 
     private static final String CHANNEL = "transfers";
     private static final int NOTIF_ID = 1001;
@@ -74,6 +82,8 @@ public class TransferService extends Service {
     private ExecutorService exec;
     private NotificationManager nm;
     private final AtomicInteger inFlight = new AtomicInteger(0);
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private int lastStartId;  // main thread only
 
     /** One queued transfer request; cancellable while still waiting. */
     private static final class Task {
@@ -92,6 +102,19 @@ public class TransferService extends Service {
     private final AtomicInteger idGen = new AtomicInteger(0);
     private volatile Task current;  // the task being processed (shown as a running Task, not queued)
 
+    /** A small Intent standing in for {@code request}, which stays in memory. */
+    static Intent handOff(Intent request) {
+        int id = handoffIds.incrementAndGet();
+        handoffs.put(id, request);
+        return new Intent().setComponent(request.getComponent())
+                .setAction(request.getAction()).putExtra(EXTRA_HANDOFF, id);
+    }
+
+    /** Server paths queued or downloading, as of the last QUEUE_UPDATE. */
+    static java.util.Set<String> claimed() {
+        return claimedNow;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -107,11 +130,23 @@ public class TransferService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStartId = startId;
         if (intent == null) {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
         String action = intent.getAction();
+        if (intent.hasExtra(EXTRA_HANDOFF)) {
+            intent = handoffs.remove(intent.getIntExtra(EXTRA_HANDOFF, 0));
+            if (intent == null) {  // the app was killed before the request got here
+                startForegroundCompat(buildOngoing(getString(R.string.notif_starting), 0, false));
+                if (inFlight.get() <= 0) {
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                    stopSelf(startId);
+                }
+                return START_NOT_STICKY;
+            }
+        }
 
         // Cancel a still-waiting task by id (no effect once it's running).
         if (ACTION_CANCEL_QUEUED.equals(action)) {
@@ -177,12 +212,20 @@ public class TransferService extends Service {
         } finally {
             synchronized (pending) { if (current == task) current = null; }
             broadcastQueue();
-            if (inFlight.decrementAndGet() <= 0) {
-                broadcast(null, 0, null, true);
-                stopForeground(Service.STOP_FOREGROUND_REMOVE);
-                stopSelf();
-            }
+            if (inFlight.decrementAndGet() <= 0) main.post(this::stopIfIdle);
         }
+    }
+
+    /**
+     * Wind down once the queue is empty. On the main thread, like onStartCommand,
+     * so a new request is either counted already or keeps the service alive: a
+     * start id older than the latest request's stops nothing.
+     */
+    private void stopIfIdle() {
+        if (inFlight.get() > 0) return;
+        broadcast(null, 0, null, true);
+        stopForeground(Service.STOP_FOREGROUND_REMOVE);
+        stopSelf(lastStartId);
     }
 
     /** Broadcast the labels + ids of the waiting tasks (the running one is excluded). */
@@ -205,7 +248,7 @@ public class TransferService extends Service {
         i.putExtra(Q_LABELS, labels);
         i.putExtra(Q_IDS, ids);
         i.putExtra(Q_CURRENT_ID, cur != null ? cur.id : -1);
-        i.putExtra(Q_CLAIMED, claimedPaths().toArray(new String[0]));
+        claimedNow = claimedPaths();
         sendBroadcast(i);
     }
 
@@ -236,7 +279,8 @@ public class TransferService extends Service {
     /**
      * The same download request with anything already queued or running removed,
      * the original when there was no overlap, or {@code null} when every file in
-     * it is already covered (so the request can simply be dropped).
+     * it is already covered and it has no folders to create (so the request can
+     * simply be dropped).
      */
     private Intent withoutClaimed(Intent intent) {
         java.util.Set<String> claimed = claimedPaths();
@@ -250,7 +294,9 @@ public class TransferService extends Service {
         for (int i = 0; i < paths.length; i++) {
             if (paths[i] != null && !claimed.contains(paths[i])) keep.add(i);
         }
-        if (keep.isEmpty()) return null;
+        // Folders to create still count: an empty folder has no files at all.
+        String[] dirs = intent.getStringArrayExtra(EXTRA_DIRS);
+        if (keep.isEmpty() && (dirs == null || dirs.length == 0)) return null;
         if (keep.size() == paths.length) return intent;  // nothing overlapped
 
         int n = keep.size();
@@ -533,29 +579,25 @@ public class TransferService extends Service {
 
     /** Display name of a content Uri (shared with the Activity's upload preview). */
     public static String displayName(Context ctx, Uri uri) {
+        return nameAndSize(ctx, uri).first;
+    }
+
+    /** Display name and byte size of a content Uri; -1 if the provider doesn't report the size. */
+    static android.util.Pair<String, Long> nameAndSize(Context ctx, Uri uri) {
         String name = null;
+        long size = -1;
         try (Cursor c = ctx.getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 if (idx >= 0) name = c.getString(idx);
+                idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) size = c.getLong(idx);
             }
         } catch (Exception ignore) {
         }
         if (name == null || name.isEmpty()) name = uri.getLastPathSegment();
         if (name == null || name.isEmpty()) name = "upload-" + System.currentTimeMillis();
-        return name;
-    }
-
-    /** Byte size of a content Uri, or -1 if the provider doesn't report it. */
-    public static long contentSize(Context ctx, Uri uri) {
-        try (Cursor c = ctx.getContentResolver().query(uri, null, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                int idx = c.getColumnIndex(OpenableColumns.SIZE);
-                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx);
-            }
-        } catch (Exception ignore) {
-        }
-        return -1;
+        return new android.util.Pair<>(name, size);
     }
 
     private static String baseName(String path) {

@@ -135,7 +135,9 @@ With the drive mounted, run this from your checkout, giving a new folder on it:
 It stops the service, copies `storage/` and `manifest.db`, checks every copied
 file against the original, sets `data_dir` in `server-config.toml` (the old file
 is saved as `.bak`), and starts the service again. If a step fails, the server
-goes back to the old folder. At the end it offers to delete the old copy,
+goes back to the old folder. Once the copy is checked and the config updated, a
+missed password prompt or a closed window no longer undoes it: at worst you start
+the service yourself. At the end it offers to delete the old copy,
 **defaulting to no**. Clients need no changes.
 
 It also sets `require_existing_data = true`: the server then refuses to start
@@ -144,6 +146,9 @@ with an empty store on the internal disk. The service retries every 5 seconds an
 comes up by itself once the drive is mounted. If you moved the data by hand, set
 it yourself.
 
+- A big copy takes hours. Over SSH, run it inside `tmux` so a dropped connection
+  can't cancel it, and come back at the end: it may need your password again to
+  start the server.
 - Mount the drive at boot (e.g. in `/etc/fstab`, with the `nofail` option). A
   drive your desktop mounts is only there after you log in.
 - The service's user must be able to write to it.

@@ -1,15 +1,21 @@
 package com.asyncstorage.dos;
 
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
+import android.provider.DocumentsContract;
 
 import androidx.documentfile.provider.DocumentFile;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The user-chosen download folder, accessed via the Storage Access Framework (a
@@ -28,6 +34,14 @@ public class SafStore {
 
     private final Context ctx;
     private final Uri treeUri;
+
+    // Folders this store has written to, and the names in them. Listing a folder
+    // for every file made each download into a big one slower than the last. Only
+    // the writing side uses these: a job makes its own store, so they start fresh.
+    // A name taken by something else meanwhile is still safe: providers give a new
+    // or renamed document another name rather than replace one.
+    private final Map<String, DocumentFile> made = new HashMap<>();
+    private final Map<Uri, Set<String>> written = new HashMap<>();
 
     public SafStore(Context ctx, String treeUriString) {
         this.ctx = ctx;
@@ -71,17 +85,42 @@ public class SafStore {
     }
 
     /**
+     * What {@code dir} holds: lower-cased name to document id. All the names come
+     * in one query; DocumentFile.getName() asks for each separately.
+     */
+    private Map<String, String> list(DocumentFile dir) {
+        Map<String, String> out = new HashMap<>();
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                dir.getUri(), DocumentsContract.getDocumentId(dir.getUri()));
+        try (Cursor c = ctx.getContentResolver().query(children, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            while (c != null && c.moveToNext()) {
+                String n = c.getString(1);
+                if (n != null) out.putIfAbsent(n.toLowerCase(Locale.ROOT), c.getString(0));
+            }
+        } catch (Exception ignore) {
+            // a folder that can't be read counts as empty, as in listFiles()
+        }
+        return out;
+    }
+
+    /**
      * The child of {@code dir} called {@code name}, ignoring case — phone storage
      * treats "Photo.jpg" and "photo.jpg" as the same name.
      */
-    private static DocumentFile child(DocumentFile dir, String name) {
+    private DocumentFile child(DocumentFile dir, String name) {
+        String id = list(dir).get(name.toLowerCase(Locale.ROOT));
+        if (id == null) return null;
         for (DocumentFile f : dir.listFiles()) {
-            String n = f.getName();
-            if (n != null && n.toLowerCase(Locale.ROOT).equals(name.toLowerCase(Locale.ROOT))) {
-                return f;
-            }
+            if (id.equals(DocumentsContract.getDocumentId(f.getUri()))) return f;
         }
         return null;
+    }
+
+    /** The lower-cased names in {@code dir}, listed the first time it's written to. */
+    private Set<String> namesIn(DocumentFile dir) {
+        return written.computeIfAbsent(dir.getUri(), u -> new HashSet<>(list(dir).keySet()));
     }
 
     /** The file or folder at {@code rel} inside the download folder, or null. */
@@ -105,6 +144,8 @@ public class SafStore {
     public DocumentFile mkdirs(String rel) {
         DocumentFile dir = root();
         if (dir == null) throw new IllegalStateException("no download folder chosen");
+        DocumentFile known = made.get(rel);
+        if (known != null) return known;
         for (String seg : Plans.parts(rel)) {
             DocumentFile sub = child(dir, seg);
             if (sub == null) sub = dir.createDirectory(seg);
@@ -113,6 +154,7 @@ public class SafStore {
             }
             dir = sub;
         }
+        made.put(rel, dir);
         return dir;
     }
 
@@ -127,10 +169,15 @@ public class SafStore {
         String parent = FolderNav.parent(Plans.normalize(rel));
         DocumentFile dir = parent.isEmpty() ? root() : mkdirs(parent);
         if (dir == null) throw new IllegalStateException("no download folder chosen");
-        final DocumentFile d = dir;
-        String tmpName = Plans.freePath(segs.get(segs.size() - 1) + ".part",
-                n -> child(d, n) != null, false);
+        String part = segs.get(segs.size() - 1) + ".part";
+        Set<String> taken = namesIn(dir);
+        String tmpName = Plans.freePath(part, n -> taken.contains(n.toLowerCase(Locale.ROOT)), false);
         DocumentFile tmp = dir.createFile("application/octet-stream", tmpName);
+        if (tmp == null && !parent.isEmpty()) {  // the folder was removed meanwhile
+            made.clear();
+            written.clear();
+            tmp = mkdirs(parent).createFile("application/octet-stream", part);
+        }
         if (tmp == null) throw new IllegalStateException("cannot create file " + tmpName);
         return tmp;
     }
@@ -146,7 +193,8 @@ public class SafStore {
         DocumentFile dir = parentPath.isEmpty() ? root() : mkdirs(parentPath);
         if (dir == null) throw new IllegalStateException("no download folder chosen");
         String name = FolderNav.leaf(norm);
-        DocumentFile existing = child(dir, name);
+        Set<String> taken = namesIn(dir);
+        DocumentFile existing = taken.contains(name.toLowerCase(Locale.ROOT)) ? child(dir, name) : null;
         if (existing != null) {
             if (overwrite && existing.isFile()) {
                 existing.delete();
@@ -155,7 +203,12 @@ public class SafStore {
                 name = Plans.freePath(name, n -> child(d, n) != null, false);
             }
         }
-        if (tmp.renameTo(name)) return name;
+        if (tmp.renameTo(name)) {
+            String got = tmp.getName();  // numbered by the provider if just taken
+            if (got != null) name = got;
+            taken.add(name.toLowerCase(Locale.ROOT));
+            return name;
+        }
         // Some providers can't rename: copy the bytes across instead.
         DocumentFile out = dir.createFile("application/octet-stream", name);
         if (out == null) throw new IOException("cannot create file " + name);
@@ -170,6 +223,8 @@ public class SafStore {
             throw e;
         }
         tmp.delete();
-        return out.getName() != null ? out.getName() : name;
+        if (out.getName() != null) name = out.getName();
+        taken.add(name.toLowerCase(Locale.ROOT));
+        return name;
     }
 }

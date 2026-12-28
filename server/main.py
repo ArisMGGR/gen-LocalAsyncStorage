@@ -43,7 +43,7 @@ from starlette.requests import ClientDisconnect
 from common.hashing import normalize_rel_path
 from server.auth import key_matches, require_api_key
 from server.config import load_config
-from server.db import ManifestDB, fold
+from server.db import ManifestDB, fold_accents
 from server.logging_setup import configure_logging, issues_logged
 from server.storage import BlobStore
 
@@ -288,7 +288,7 @@ async def upload(
     # Uploads only ever create new files: a name that's already taken — by a
     # file, a folder, or an upload still in flight — is refused, never replaced.
     _refuse_taken_name(rel)
-    _uploads_in_flight.add(fold(rel))
+    _uploads_in_flight.add(fold_accents(rel))
     try:
         return await _receive_upload(request, rel, max_bytes, x_content_sha256, x_mtime)
     except ClientDisconnect:
@@ -297,7 +297,7 @@ async def upload(
         log.info("Upload of '%s' stopped by the client", rel)
         return Response(status_code=499)
     finally:
-        _uploads_in_flight.discard(fold(rel))
+        _uploads_in_flight.discard(fold_accents(rel))
 
 
 def _refuse_taken_name(rel: str, folder_ok: bool = False, allow: str | None = None) -> None:
@@ -310,12 +310,12 @@ def _refuse_taken_name(rel: str, folder_ok: bool = False, allow: str | None = No
     allowed, for creating a folder (idempotent) rather than a file. ``allow``
     is a file that may match, for a move that only changes its source's case.
     """
-    if fold(rel) in _uploads_in_flight:
+    if fold_accents(rel) in _uploads_in_flight:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"'{rel}' is already being uploaded",
         )
-    existing = db.live_file_like(rel, allow=allow)
+    existing = db.live_file_like(rel, allow=allow) or _file_in_the_way(rel, allow)
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -332,7 +332,7 @@ def _refuse_taken_name(rel: str, folder_ok: bool = False, allow: str | None = No
     parts = rel.split("/")[:-1]
     for i in range(1, len(parts) + 1):
         name = "/".join(parts[:i])
-        if db.live_file_like(name) is not None or fold(name) in _uploads_in_flight:
+        if db.live_file_like(name) is not None or fold_accents(name) in _uploads_in_flight:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"'{name}' is a file, not a folder",
@@ -342,6 +342,21 @@ def _refuse_taken_name(rel: str, folder_ok: bool = False, allow: str | None = No
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"a folder named like '{name}' already exists with different case",
             )
+
+
+def _file_in_the_way(rel: str, allow: str | None) -> str | None:
+    """A live file, other than ``allow``, that this disk already holds at ``rel``.
+
+    Only a macOS disk gets this far: it holds both spellings of an accented
+    name as one file, where other disks keep two.
+    """
+    with contextlib.suppress(OSError):  # a name the disk refuses is reported later
+        if store.exists(rel):
+            key = fold_accents(rel)
+            for e in db.list_all():
+                if not e.deleted and e.path != allow and fold_accents(e.path) == key:
+                    return e.path
+    return None
 
 
 def _reserve_quota(held: int, need: int, ahead: int = 0) -> int:
@@ -457,7 +472,13 @@ async def _receive_upload(
                 fh.flush()
                 await asyncio.to_thread(os.fsync, fh.fileno())
 
-        entry = db.upsert(rel, sha256=actual, size=size, mtime=x_mtime)
+        try:
+            entry = db.upsert(rel, sha256=actual, size=size, mtime=x_mtime)
+        except Exception:
+            # e.g. a full disk: a file the manifest doesn't list could never be
+            # seen or deleted, so its bytes don't stay either.
+            store.delete(rel)
+            raise
     finally:
         _release_quota(reserved)
     return {"entry": entry.to_dict()}
@@ -471,7 +492,7 @@ def _release_quota(held: int) -> None:
 @contextlib.contextmanager
 def _disk_errors_as_http(what: str) -> Iterator[None]:
     """Report an OS error from the disk (a name too long for it, a full disk)
-    as a clean HTTP error rather than a bare 500; used by uploads and moves.
+    as a clean HTTP error rather than a bare 500; used by uploads, moves and deletes.
     Only the OS's reason is sent, never the server's own paths."""
     try:
         yield
@@ -491,7 +512,9 @@ def delete(path: str = Query(...)) -> dict:
     # path the manifest doesn't hold can still name another file's blob.
     existing = db.get(rel)
     if existing is not None and not existing.deleted:
-        store.delete(rel)
+        # e.g. a file another program has open, on Windows.
+        with _disk_errors_as_http("cannot delete that file"):
+            store.delete(rel)
     entry = db.mark_deleted(rel)
     if entry is None:
         # Nothing to delete; report it as an idempotent success tombstone.
@@ -520,8 +543,18 @@ async def move(src: str = Query(...), dst: str = Query(...)) -> dict:
     # and without the server's own paths.
     with _disk_errors_as_http("cannot move to that path"):
         store.move(s, d)
-    new_entry = db.move_file(s, d)
-    return {"entry": new_entry.to_dict() if new_entry else None}
+    try:
+        new_entry = db.move_file(s, d)
+    except Exception:
+        # e.g. a full disk: put the file back where the manifest still has it.
+        store.move(d, s)
+        raise
+    if new_entry is None:
+        # Deleted by another request since the check above: finish that delete,
+        # or the file would stay on disk where no client can see it.
+        store.delete(d)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="source not found")
+    return {"entry": new_entry.to_dict()}
 
 
 @app.post("/folder", dependencies=[Depends(require_api_key)])

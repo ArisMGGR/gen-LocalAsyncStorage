@@ -172,8 +172,7 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
             h.name.setText("📁  " + FolderNav.leaf(r.path));
             h.size.setText("—");
             h.action.setText("⋮");  // the folder's actions menu
-            h.itemView.setBackgroundColor(
-                    selectedFolders.contains(r.path) ? SELECTED_BG : Color.TRANSPARENT);
+            h.itemView.setBackgroundColor(folderBackground(r.path));
             h.action.setOnClickListener(v -> listener.onFolderMenu(r.path));
             // With a selection active, tapping a folder toggles it into the selection
             // instead of opening it (open via the ⋮ menu). With nothing selected, open.
@@ -226,6 +225,11 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
         }
     }
 
+    /** A folder row's colour when nothing is being dragged over it. */
+    private int folderBackground(String folder) {
+        return selectedFolders.contains(folder) ? SELECTED_BG : Color.TRANSPARENT;
+    }
+
     /** A drop target that moves the dropped file/folder into {@code targetFolder}. */
     private View.OnDragListener dropListener(final String targetFolder) {
         return (v, event) -> {
@@ -239,10 +243,10 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
                     return true;
                 case DragEvent.ACTION_DRAG_EXITED:
                 case DragEvent.ACTION_DRAG_ENDED:
-                    v.setBackgroundColor(Color.TRANSPARENT);
+                    v.setBackgroundColor(folderBackground(targetFolder));
                     return true;
                 case DragEvent.ACTION_DROP:
-                    v.setBackgroundColor(Color.TRANSPARENT);
+                    v.setBackgroundColor(folderBackground(targetFolder));
                     Object ls = event.getLocalState();
                     if (ls instanceof FileEntry) {
                         listener.onDropIntoFolder((FileEntry) ls, targetFolder);

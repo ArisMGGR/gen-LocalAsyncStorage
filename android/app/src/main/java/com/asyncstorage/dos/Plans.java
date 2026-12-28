@@ -187,14 +187,18 @@ public final class Plans {
      * {@code path} with any folder on the way that is really a file numbered like
      * a folder ("Trash/report/b.txt" beside file "Trash/report" becomes
      * "Trash/report (1)/b.txt"): the server refuses anything beneath a file.
-     * Mirrors the desktop client's clear_ancestors.
+     * A numbered folder is recorded in {@code spelling}, if not null, so the rest
+     * of a batch goes into it too (see {@link #matchCase}). Mirrors the desktop
+     * client's clear_ancestors.
      */
-    static String clearAncestors(String path, Set<String> files, Set<String> taken) {
+    static String clearAncestors(String path, Set<String> files, Set<String> taken,
+                                 Map<String, String> spelling) {
         String out = path;
         for (int slash = out.indexOf('/'); slash >= 0; slash = out.indexOf('/', slash + 1)) {
             String node = out.substring(0, slash);
             if (files.contains(lower(node))) {
                 String free = freePath(node, q -> taken.contains(lower(q)), true);
+                if (spelling != null) spelling.put(lower(node), free);
                 out = free + out.substring(slash);
                 slash = free.length();
             }
@@ -232,23 +236,29 @@ public final class Plans {
         TrashPlan plan = new TrashPlan();
         for (String folder : folders) {
             String dst = freePath(
-                    clearAncestors(matchCase(trashPath(folder), spelling, false), filesThere, taken),
+                    clearAncestors(matchCase(trashPath(folder), spelling, false), filesThere, taken,
+                            spelling),
                     p -> taken.contains(lower(p)), true);
-            taken.add(lower(dst));
+            // The rest of the batch must fit around it, as in planRestore.
+            taken.addAll(serverNames(Collections.emptyList(), FolderNav.allFolders(
+                    Collections.singletonList(dst + "/-"), Collections.emptyList())));
             learnSpelling(spelling, dst, true);
             plan.folderTargets.add(new String[]{folder, dst});
             for (String p : pathsUnder(folder, filePaths)) {
                 String moved = dst + p.substring(folder.length());
-                taken.add(lower(moved));
+                taken.addAll(serverNames(Collections.singletonList(moved), Collections.emptyList()));
+                filesThere.add(lower(moved));
                 plan.moves.add(new String[]{p, moved});
             }
         }
         for (String p : files) {
             if (underAny(p, folders)) continue;
             String dst = freePath(
-                    clearAncestors(matchCase(trashPath(p), spelling, false), filesThere, taken),
+                    clearAncestors(matchCase(trashPath(p), spelling, false), filesThere, taken,
+                            spelling),
                     q -> taken.contains(lower(q)), false);
-            taken.add(lower(dst));
+            taken.addAll(serverNames(Collections.singletonList(dst), Collections.emptyList()));
+            filesThere.add(lower(dst));
             learnSpelling(spelling, dst, false);
             plan.moves.add(new String[]{p, dst});
         }
@@ -332,8 +342,9 @@ public final class Plans {
             if (!f.startsWith(TRASH + "/")) continue;
             String dst = matchCase(trashOrigin(f, origins), spelling, true);
             // Numbered as its files are (see planRestore) if the name is now a file.
-            String checked = clearAncestors(dst + "/-", files, files);
-            dst = checked.substring(0, checked.length() - 2);
+            String checked = clearAncestors(dst + "/-", files, files, null);
+            // That name may be a folder already, in another case: reuse it.
+            dst = matchCase(checked.substring(0, checked.length() - 2), spelling, true);
             learnSpelling(spelling, dst, true);
             out.add(new String[]{f, dst});
         }
@@ -356,9 +367,12 @@ public final class Plans {
         List<String[]> moves = new ArrayList<>();
         for (String p : paths) {
             String dst = freePath(
-                    clearAncestors(matchCase(trashOrigin(p, origins), spelling, false), filesThere, taken),
+                    clearAncestors(matchCase(trashOrigin(p, origins), spelling, false), filesThere, taken,
+                            spelling),
                     q -> taken.contains(lower(q)), false);
-            taken.add(lower(dst));
+            // The rest of the batch must fit around this file and its folders.
+            taken.addAll(serverNames(Collections.singletonList(dst), Collections.emptyList()));
+            filesThere.add(lower(dst));
             learnSpelling(spelling, dst, false);
             moves.add(new String[]{p, dst});
         }

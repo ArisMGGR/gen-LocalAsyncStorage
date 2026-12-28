@@ -295,6 +295,28 @@ class PlanTest(unittest.TestCase):
         )
         self.assertEqual(back, [("Trash/a/empty", "a (1)/empty"), ("Trash/a", "a (1)")])
 
+    def test_restored_items_make_room_for_each_other(self):
+        # F-123: file "n" and folder "n" come back together; the server refused
+        # anything beneath the file just restored.
+        paths = ["Trash/n", "Trash/n (1)/x", "Trash/n (1)/y"]
+        origins = {"Trash/n": "n", "Trash/n (1)": "n"}
+        self.assertEqual(
+            [d for _s, d in gui.plan_restore(paths, paths, [], origins)],
+            ["n", "n (1)/x", "n (1)/y"],
+        )
+        # The other way round: the file makes room for the folder restored first.
+        paths = ["Trash/r/b.txt", "Trash/r (1)"]
+        origins = {"Trash/r/b.txt": "r/b.txt", "Trash/r (1)": "r"}
+        self.assertEqual(
+            [d for _s, d in gui.plan_restore(paths, paths, [], origins)],
+            ["r/b.txt", "r (1)"],
+        )
+        # A numbered folder that exists in another case is reused as it's spelt.
+        self.assertEqual(
+            gui.plan_restore_folders(["Trash/A"], None, ["a", "a (1)/b"], []),
+            [("Trash/A", "a (1)")],
+        )
+
     def test_restore_uses_the_recorded_origin(self):
         # F-040: a second a.txt sits in Trash as "a (1).txt" but came from a.txt;
         # a folder trashed as "b (1)" came from b, empty sub-folders included.
@@ -385,6 +407,29 @@ class UploadTest(unittest.TestCase):
         moves, targets = gui.plan_trash([], ["report/c"], files, [])
         self.assertEqual(targets, [("report/c", "Trash/report (1)/c")])
         self.assertEqual(moves, [("report/c/d.txt", "Trash/report (1)/c/d.txt")])
+
+    def test_trashed_items_make_room_for_each_other(self):
+        # F-146: the server refused the second, beneath the file just trashed.
+        files = ["Trash/a", "a", "a (1)/x", "a (1)/y"]
+        moves, _ = gui.plan_trash(["a", "a (1)/x", "a (1)/y"], [], files, [])
+        self.assertEqual([d for _s, d in moves],
+                         ["Trash/a (1)", "Trash/a (1) (1)/x", "Trash/a (1) (1)/y"])
+        # The other way round: the file makes room for the folder.
+        moves, _ = gui.plan_trash(["a (1)/x", "a"], [], files, [])
+        self.assertEqual([d for _s, d in moves], ["Trash/a (1)/x", "Trash/a (2)"])
+
+    def test_two_downloads_never_overwrite_one_file(self):
+        # F-147: on macOS "A.txt" and "a.txt" are two paths to one file.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "a.txt").write_bytes(b"mine")
+        names = ["x/a.txt", "y/A.txt"]
+        plan = gui.plan_downloads(root, names, [], names, ["x", "y"])
+        gui.resolve_clashes(plan, "overwrite")
+        for item in plan.items:
+            gui.write_target(item).write_text(item.path)
+        self.assertEqual(sorted(p.read_text() for p in root.iterdir()), names)
 
     def test_free_path_numbers_files_and_folders(self):
         self.assertEqual(gui.free_path("d/a.txt", {"d/a.txt", "d/a (1).txt"}), "d/a (2).txt")
@@ -783,6 +828,25 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(self.server.db.list_folders(), [])
         self.assertEqual(self.server.live(), ["a.txt"])
 
+    def test_a_new_folder_goes_where_the_prompt_said(self):
+        # F-138: a poll while the prompt was open sent it to another folder.
+        self.server.db.create_folder("docs")
+        app = self.open_window()
+        app._navigate("docs")
+
+        def answer(_title, question, **_kw):
+            self.assertIn("inside /docs", question)
+            self.server.db.delete_folder("docs")  # another client's delete
+            app._poll_now(silent=True)
+            self.flush()
+            self.assertEqual(app._cwd, "")
+            return "new"
+
+        with mock.patch.object(gui.simpledialog, "askstring", answer):
+            app._new_folder()
+        self.flush()
+        self.assertIn("docs/new", self.server.db.list_folders())
+
     def test_a_config_that_did_not_load_is_explained_and_prefilled(self):
         # F-053: the status line and the settings screen give the reason, and
         # the screen starts from what the file held.
@@ -873,6 +937,28 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(app._cwd, gui.TRASH)
         app._toggle_trash()
         self.assertEqual(app._cwd, "docs")
+
+    def test_a_double_click_on_open_opens_once(self):
+        # F-127: the second click landed on ".." and closed the folder again.
+        self.server.add_file("a/x.txt")
+        app = self.open_window()
+        event = types.SimpleNamespace(x=5, y=5, x_root=0, y_root=0)
+        rows = iter(["dir:a", "dir:a"])
+        with mock.patch.object(app.tree, "identify_row", lambda y: next(rows, "up")), \
+                mock.patch.object(app.tree, "identify", lambda *a: "cell"), \
+                mock.patch.object(app.tree, "identify_column", lambda x: app._action_col):
+            app._on_press(event)
+            app._on_release(event)
+            app._on_double(event)
+            self.assertEqual(app._cwd, "a")
+        app._navigate("")
+        with mock.patch.object(app.tree, "identify_row", lambda y: "dir:a"), \
+                mock.patch.object(app.tree, "identify", lambda *a: "cell"), \
+                mock.patch.object(app.tree, "identify_column", lambda x: "#1"):
+            app._on_press(event)
+            app._on_release(event)
+            app._on_double(event)  # on the name, a double-click still opens
+        self.assertEqual(app._cwd, "a")
 
     def test_a_poll_keeps_the_focused_row(self):
         # F-088: Shift-click extends from it, and every rebuild lost it.

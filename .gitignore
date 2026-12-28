@@ -13,6 +13,8 @@ env/
 !.env.example
 *.toml
 !*.example.toml
+# Leftover copies of a config, e.g. move-data.sh's temp file (holds the API key)
+*.toml?*
 *.bak
 
 # Runtime data (server data_dir, logs, manifest DB, partial transfers)

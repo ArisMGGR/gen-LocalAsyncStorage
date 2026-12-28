@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import fastapi  # noqa: F401
@@ -406,6 +407,106 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(r.status_code, 409, r.text)
         self.assertEqual(original.content, b"ORIGINAL")
 
+    def test_the_other_spelling_of_an_accented_name_never_replaces(self):
+        # F-145: a macOS disk holds both spellings as one file, so the second
+        # upload replaced the first. Other disks keep two files, and still may.
+        import unicodedata
+
+        one, two = "Caf\u00e9.txt", "Cafe\u0301.txt"
+
+        async def scenario(c):
+            await self.upload(c, one, b"first")
+            await self.upload(c, "b", b"bee")
+            return (
+                await self.upload(c, two, b"second"),
+                await c.post("/move", params={"src": "b", "dst": two}),
+                await c.get("/download", params={"path": one}),
+                await c.post("/move", params={"src": one, "dst": two}),
+                await c.get("/manifest"),
+            )
+
+        real = self.main.store._abs
+        with mock.patch.object(
+            self.main.store, "_abs", lambda p: real(unicodedata.normalize("NFC", p))
+        ):
+            upload, move, kept, respelt, manifest = self.run_client(scenario)
+        self.assertEqual((upload.status_code, move.status_code), (409, 409), upload.text)
+        self.assertEqual(kept.content, b"first")
+        self.assertEqual(respelt.status_code, 200)  # its own name may change spelling
+        live = [f["path"] for f in manifest.json()["files"] if not f["deleted"]]
+        self.assertEqual(sorted(live), [two, "b"])
+        # Read from the disk: the stand-in above can't find a respelt name.
+        self.assertEqual((self.data_dir / "storage" / two).read_bytes(), b"first")
+
+    def test_both_spellings_are_kept_where_the_disk_keeps_both(self):
+        async def scenario(c):
+            return [(await self.upload(c, n, b"x")).status_code
+                    for n in ("Caf\u00e9.txt", "Cafe\u0301.txt")]
+
+        codes = self.run_client(scenario)
+        on_disk = len(list((self.data_dir / "storage").iterdir()))
+        self.assertEqual(codes, [200, 200] if on_disk == 2 else [200, 409])
+
+    def test_a_move_the_manifest_cannot_record_is_undone(self):
+        # F-125: the blob stayed at the new path while the manifest had the old one.
+        import sqlite3
+
+        async def scenario(c):
+            await self.upload(c, "d/a.txt", b"data")
+            self.main.db._conn.execute("PRAGMA busy_timeout = 0")
+            other = sqlite3.connect(self.data_dir / "manifest.db", isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    await c.post("/move", params={"src": "d/a.txt", "dst": "b.txt"})
+            finally:
+                other.close()
+            self.assertFalse(self.main.db._conn.in_transaction)
+            kept = await c.get("/download", params={"path": "d/a.txt"})
+            return kept, await c.post("/move", params={"src": "d/a.txt", "dst": "b.txt"})
+
+        kept, retried = self.run_client(scenario)
+        self.assertEqual(kept.content, b"data")
+        self.assertEqual(retried.status_code, 200)
+
+    def test_a_file_deleted_during_its_move_leaves_nothing_behind(self):
+        # F-134: the move answered 200 and its file stayed, seen by no client.
+        real = self.main.store.move
+
+        def move_then_deleted(src, dst):
+            real(src, dst)
+            self.main.db.mark_deleted(src)  # another client's delete lands here
+
+        async def scenario(c):
+            await self.upload(c, "a.txt", b"data")
+            with mock.patch.object(self.main.store, "move", move_then_deleted):
+                moved = await c.post("/move", params={"src": "a.txt", "dst": "d/b.txt"})
+            return moved, await c.get("/manifest")
+
+        moved, manifest = self.run_client(scenario)
+        self.assertEqual(moved.status_code, 404)
+        self.assertEqual([f for f in manifest.json()["files"] if not f["deleted"]], [])
+        self.assertEqual(list((self.data_dir / "storage").iterdir()), [])
+
+    def test_an_upload_the_manifest_cannot_record_leaves_no_file(self):
+        # F-128: its bytes stayed on disk, where no client could see or delete them.
+        import sqlite3
+
+        async def scenario(c):
+            self.main.db._conn.execute("PRAGMA busy_timeout = 0")
+            other = sqlite3.connect(self.data_dir / "manifest.db", isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    await self.upload(c, "d/a.txt", b"data")
+            finally:
+                other.close()
+            self.assertFalse(self.main.db._conn.in_transaction)
+            self.assertEqual(list((self.data_dir / "storage").iterdir()), [])
+            return await self.upload(c, "d/a.txt", b"data")
+
+        self.assertEqual(self.run_client(scenario).status_code, 200)
+
     def test_move_may_change_only_the_case_of_its_own_name(self):
         async def scenario(c):
             await self.upload(c, "a.txt", b"data")
@@ -417,6 +518,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(renamed.content, b"data")
         live = [f["path"] for f in manifest.json()["files"] if not f["deleted"]]
         self.assertEqual(live, ["A.txt"])
+        # F-131: on Windows the disk kept the old spelling.
+        self.assertEqual([p.name for p in (self.data_dir / "storage").iterdir()], ["A.txt"])
 
     def test_deleting_an_unknown_case_variant_keeps_the_file(self):
         async def scenario(c):
@@ -506,6 +609,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(
             [p.name for p in (self.data_dir / "storage").iterdir()], ["a.txt"]
         )
+
+    def test_a_delete_the_disk_refuses_gives_the_reason(self):
+        # F-140: on Windows, deleting a file another program has open was a bare 500.
+        async def scenario(c):
+            await self.upload(c, "a.txt", b"a")
+            in_use = PermissionError(13, "in use by another process")
+            with mock.patch.object(self.main.store, "delete", side_effect=in_use):
+                refused = await c.post("/delete", params={"path": "a.txt"})
+            return refused, await c.get("/download", params={"path": "a.txt"})
+
+        refused, kept = self.run_client(scenario)
+        self.assertEqual(refused.status_code, 409)
+        self.assertIn("in use by another process", refused.json()["detail"])
+        self.assertEqual(kept.content, b"a")
 
     # -- the clients' Trash and Restore plans pass the case rule (F-048) --
 
@@ -640,6 +757,14 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaises(RuntimeError, msg=raw):
                 load_config(path)
 
+    def test_infinite_numbers_are_a_config_error(self):
+        # F-142: int(inf) raises OverflowError, which escaped as a traceback.
+        for table, key in (("", "port"), ("[limits]\n", "max_file_bytes"),
+                           ("[limits]\n", "max_concurrent_uploads"),
+                           ("[limits]\n", "max_total_bytes")):
+            with self.assertRaisesRegex(RuntimeError, key, msg=key):
+                self.load(f"{table}{key} = inf\n")
+
     def test_a_non_finite_upload_timeout_is_refused(self):
         # F-100: NaN passed "positive" and crashed the event loop at the first upload.
         for value in ("nan", "inf"):
@@ -691,6 +816,53 @@ class BlobStoreTest(unittest.TestCase):
             fh.write(b"b")
         self.assertEqual((Path(tmp.name) / "x").read_bytes(), b"b")
 
+    def test_a_refused_move_leaves_no_folders_behind(self):
+        # F-130: empty x/ stayed on disk, so a later file "x" was refused.
+        from server.storage import BlobStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = BlobStore(tmp.name)
+        with store.staged_write("a", 1.0) as fh:
+            fh.write(b"a")
+        with self.assertRaises(OSError):
+            store.move("a", "x/" + "n" * 300)
+        self.assertEqual([p.name for p in Path(tmp.name).iterdir()], ["a"])
+
+    def test_a_folder_the_disk_refuses_leaves_no_folders_behind(self):
+        # F-133: x/ stayed when the folder inside it couldn't be made.
+        from server.storage import BlobStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = BlobStore(tmp.name)
+        with store.staged_write("a", 1.0) as fh:
+            fh.write(b"a")
+        refused = "x/" + "n" * 300 + "/z"
+        with self.assertRaises(OSError):
+            store.move("a", refused)
+        self.assertEqual([p.name for p in Path(tmp.name).iterdir()], ["a"])
+        with self.assertRaises(OSError):
+            with store.staged_write(refused, 1.0):
+                pass
+        self.assertEqual([p.name for p in Path(tmp.name).iterdir()], ["a"])
+
+    def test_a_folder_that_cannot_be_pruned_does_not_fail_the_move(self):
+        # F-124: a folder in use (Windows) turned a finished move into an error.
+        from server.storage import BlobStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = BlobStore(tmp.name)
+        for name in ("d/a", "d/sub/b"):
+            with store.staged_write(name, 1.0) as fh:
+                fh.write(b"x")
+        with mock.patch.object(Path, "rmdir", side_effect=PermissionError(13, "in use")):
+            store.move("d/a", "moved")
+            store.delete("d/sub/b")
+        self.assertTrue(store.exists("moved"))
+        self.assertFalse(store.exists("d/sub/b"))
+
 
 class DailyFileHandlerTest(unittest.TestCase):
     def test_writes_to_a_dated_log_file(self):
@@ -735,6 +907,32 @@ class ManifestDBTest(unittest.TestCase):
         self.addCleanup(db._conn.close)
         self.assertEqual(db.get("a").moved_from, "")
         self.assertEqual(db.move_file("a", "b").moved_from, "a")
+
+    def test_a_change_that_cannot_be_committed_is_undone(self):
+        # F-141: it raised, but still showed as done, and its transaction stayed open.
+        import sqlite3
+
+        from server.db import ManifestDB
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "manifest.db"
+        db = ManifestDB(path)
+        self.addCleanup(db._conn.close)
+        db.upsert("a", "x", 1, 1.0)
+        db.create_folder("kept")
+        db._conn.execute("PRAGMA busy_timeout = 0")
+        reader = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM manifest").fetchall()  # blocks every commit
+        for change in (lambda: db.mark_deleted("a"), lambda: db.create_folder("new"),
+                       lambda: db.delete_folder("kept")):
+            with self.assertRaises(sqlite3.OperationalError):
+                change()
+            self.assertFalse(db._conn.in_transaction)
+            self.assertFalse(db.get("a").deleted)
+            self.assertEqual(db.list_folders(), ["kept"])
 
 
 if __name__ == "__main__":

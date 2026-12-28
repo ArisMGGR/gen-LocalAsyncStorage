@@ -15,6 +15,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from common.hashing import FileEntry
@@ -28,6 +29,14 @@ def fold(path: str) -> str:
     given out: the second would silently overwrite the first's blob.
     """
     return path.casefold()
+
+
+def fold_accents(path: str) -> str:
+    """``fold``, with both ways of writing an accented letter made the same.
+
+    "\u00e9" and "e\u0301" look alike but are different names, except on a macOS disk.
+    """
+    return unicodedata.normalize("NFC", fold(unicodedata.normalize("NFC", path)))
 
 
 class ManifestDB:
@@ -114,21 +123,25 @@ class ManifestDB:
     def upsert(self, path: str, sha256: str, size: int, mtime: float) -> FileEntry:
         """Insert or update a live (non-deleted) file, bumping its version."""
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO manifest (path, sha256, size, mtime, version, deleted, moved_from)
-                VALUES (?, ?, ?, ?, 1, 0, '')
-                ON CONFLICT(path) DO UPDATE SET
-                    sha256     = excluded.sha256,
-                    size       = excluded.size,
-                    mtime      = excluded.mtime,
-                    version    = manifest.version + 1,
-                    deleted    = 0,
-                    moved_from = ''
-                """,
-                (path, sha256, size, mtime),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO manifest (path, sha256, size, mtime, version, deleted, moved_from)
+                    VALUES (?, ?, ?, ?, 1, 0, '')
+                    ON CONFLICT(path) DO UPDATE SET
+                        sha256     = excluded.sha256,
+                        size       = excluded.size,
+                        mtime      = excluded.mtime,
+                        version    = manifest.version + 1,
+                        deleted    = 0,
+                        moved_from = ''
+                    """,
+                    (path, sha256, size, mtime),
+                )
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()  # leave nothing half-written for the next commit
+                raise
         return self.get(path)  # type: ignore[return-value]
 
     def mark_deleted(self, path: str) -> FileEntry | None:
@@ -139,15 +152,19 @@ class ManifestDB:
             ).fetchone()
             if existing is None:
                 return None
-            self._conn.execute(
-                """
-                UPDATE manifest
-                SET deleted = 1, size = 0, mtime = ?, version = version + 1
-                WHERE path = ?
-                """,
-                (time.time(), path),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE manifest
+                    SET deleted = 1, size = 0, mtime = ?, version = version + 1
+                    WHERE path = ?
+                    """,
+                    (time.time(), path),
+                )
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()  # as in upsert
+                raise
         return self.get(path)
 
     def move_file(self, src: str, dst: str) -> FileEntry | None:
@@ -165,29 +182,33 @@ class ManifestDB:
             ).fetchone()
             if row is None or row["deleted"]:
                 return None
-            self._conn.execute(
-                """
-                INSERT INTO manifest (path, sha256, size, mtime, version, deleted, moved_from)
-                VALUES (?, ?, ?, ?, 1, 0, ?)
-                ON CONFLICT(path) DO UPDATE SET
-                    sha256     = excluded.sha256,
-                    size       = excluded.size,
-                    mtime      = excluded.mtime,
-                    version    = manifest.version + 1,
-                    deleted    = 0,
-                    moved_from = excluded.moved_from
-                """,
-                (dst, row["sha256"], row["size"], row["mtime"], src),
-            )
-            self._conn.execute(
-                """
-                UPDATE manifest
-                SET deleted = 1, size = 0, mtime = ?, version = version + 1
-                WHERE path = ?
-                """,
-                (now, src),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO manifest (path, sha256, size, mtime, version, deleted, moved_from)
+                    VALUES (?, ?, ?, ?, 1, 0, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        sha256     = excluded.sha256,
+                        size       = excluded.size,
+                        mtime      = excluded.mtime,
+                        version    = manifest.version + 1,
+                        deleted    = 0,
+                        moved_from = excluded.moved_from
+                    """,
+                    (dst, row["sha256"], row["size"], row["mtime"], src),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE manifest
+                    SET deleted = 1, size = 0, mtime = ?, version = version + 1
+                    WHERE path = ?
+                    """,
+                    (now, src),
+                )
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()  # leave nothing half-written for the next commit
+                raise
         return self.get(dst)
 
     # -- folders -------------------------------------------------------------
@@ -251,14 +272,22 @@ class ManifestDB:
         segments = path.split("/")
         ancestors = ["/".join(segments[: i + 1]) for i in range(len(segments))]
         with self._lock:
-            self._conn.executemany(
-                "INSERT OR IGNORE INTO folders (path) VALUES (?)",
-                [(p,) for p in ancestors],
-            )
-            self._conn.commit()
+            try:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO folders (path) VALUES (?)",
+                    [(p,) for p in ancestors],
+                )
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()  # as in upsert
+                raise
 
     def delete_folder(self, path: str) -> None:
         """Remove a single folder entry. Emptiness is enforced by the caller."""
         with self._lock:
-            self._conn.execute("DELETE FROM folders WHERE path = ?", (path,))
-            self._conn.commit()
+            try:
+                self._conn.execute("DELETE FROM folders WHERE path = ?", (path,))
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()  # as in upsert
+                raise

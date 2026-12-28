@@ -171,7 +171,9 @@ raw = tomllib.loads(path.read_text(encoding="utf-8"))
 s, l = raw.get("server") or {}, raw.get("limits") or {}
 def absolute(v):
     p = pathlib.Path(str(v)).expanduser()
-    return str(p if p.is_absolute() else (base / p).resolve())
+    # Links are followed, as they are in the old folder's own path, so the two
+    # can be compared.
+    return str((base / p).resolve())
 data_dir = s.get("data_dir") or "./data"
 log_dir = s.get("log_dir") or ""
 require = str(s.get("require_existing_data", False)).strip().lower()
@@ -303,6 +305,11 @@ if [ -n "$OLD_CFG" ]; then
     C_DATA_DIR_RAW="./data"; C_DATA_DIR="$SCRIPT_DIR/data"
   else
     case "$OLD_DATA" in
+      "$OLD_WD")
+        say "    Your stored files are in the old folder itself, at $OLD_DATA."
+        say "    The new install will keep using them there."
+        DATA_ACTION="keep"; C_DATA_DIR_RAW="$OLD_DATA"
+        ;;
       "$OLD_WD"/*)
         rel="${OLD_DATA#"$OLD_WD"/}"
         NEW_DATA="$SCRIPT_DIR/$rel"
@@ -447,6 +454,7 @@ if [ "$ASK_SETTINGS" -eq 1 ]; then
     [[ "$C_PORT" =~ ^[0-9]+$ ]] && [ "$C_PORT" -ge 1 ] && [ "$C_PORT" -le 65535 ] && break
     say "    The port must be a number from 1 to 65535."
   done
+  C_PORT=$((10#$C_PORT))   # "08000" isn't a number in the config file
 
   # --- Data folder (already decided when importing stored files)
   if [ "$DATA_ACTION" = "none" ] && [ -z "$OLD_CFG" ]; then
@@ -481,6 +489,9 @@ if [ "$ASK_SETTINGS" -eq 1 ]; then
   [ "$gib" = "$shown" ] || C_MAX_FILE="$(gib_to_bytes "$gib")"
 fi
 [ -z "$C_HOST" ] && C_HOST="127.0.0.1"
+# In a URL, an IPv6 address goes in brackets.
+URL_HOST="$C_HOST"
+case "$URL_HOST" in *:*) URL_HOST="[$URL_HOST]" ;; esac
 
 # =============================================================================
 step 4 "Network"
@@ -537,7 +548,7 @@ case "$KEY_SOURCE" in
   pasted)    say "    API key:         the one you pasted" ;;
   generated) say "    API key:         newly generated (shown at the end)" ;;
 esac
-say "    Listen on:       http://$C_HOST:$C_PORT"
+say "    Listen on:       http://$URL_HOST:$C_PORT"
 say "    Limits:          storage $([ "$C_MAX_TOTAL" -eq 0 ] && echo unlimited || human "$C_MAX_TOTAL"), per file $(human "$C_MAX_FILE")"
 [ "$OPEN_FW" -eq 1 ] && say "    Firewall:        allow port $C_PORT in ufw (if active)"
 say "    Service:         $SERVICE_NAME — started now and at every boot"
@@ -702,7 +713,7 @@ as_root systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
 as_root systemctl restart "$SERVICE_NAME"
 
 # --- Health check -----------------------------------------------------------
-PROBE_HOST="$C_HOST"
+PROBE_HOST="$URL_HOST"
 [ "$PROBE_HOST" = "0.0.0.0" ] && PROBE_HOST="127.0.0.1"
 HEALTH_URL="http://$PROBE_HOST:$C_PORT/health"
 healthy=0
@@ -731,9 +742,9 @@ echo
 say "Connect your clients (desktop app ⚙ Settings, or the Android app) with:"
 if [ "$ON_TAILSCALE" -eq 1 ]; then
   say "    Server URL:  http://$(hostname -s):$C_PORT   (MagicDNS name)"
-  say "            or   http://$C_HOST:$C_PORT"
+  say "            or   http://$URL_HOST:$C_PORT"
 else
-  say "    Server URL:  http://$C_HOST:$C_PORT"
+  say "    Server URL:  http://$URL_HOST:$C_PORT"
 fi
 if [ "$KEY_SOURCE" = "generated" ]; then
   say "    API key:     $C_API_KEY"

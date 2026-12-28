@@ -113,6 +113,7 @@
 
     <!-- upload -->
     <string name="no_file_picker">No file picker app found.</string>
+    <string name="checking_files">Checking files… %1$d of %2$d</string>
     <string name="upload_title">Upload to server?</string>
     <string name="upload_msg">Upload %d file(s) to the server?</string>
     <string name="cant_upload_title">Can\'t upload here</string>

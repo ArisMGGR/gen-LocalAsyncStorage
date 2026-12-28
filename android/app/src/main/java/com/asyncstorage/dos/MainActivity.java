@@ -166,9 +166,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                 if (queueLabels == null) queueLabels = new String[0];
                 if (queueIds == null) queueIds = new int[0];
                 currentTransferId = i.getIntExtra(TransferService.Q_CURRENT_ID, -1);
-                String[] claimed = i.getStringArrayExtra(TransferService.Q_CLAIMED);
-                claimedDownloads = new java.util.HashSet<>(claimed == null
-                        ? Collections.emptyList() : java.util.Arrays.asList(claimed));
+                claimedDownloads = TransferService.claimed();
                 refreshQueue();
                 // The finish broadcast is missed while paused, so a transfer that
                 // ended in the background clears its row here.
@@ -1397,7 +1395,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                 .putExtra(TransferService.EXTRA_SIZES, sizes)
                 .putExtra(TransferService.EXTRA_DIRS, plan.dirs.toArray(new String[0]))
                 .putExtra(TransferService.EXTRA_LABEL, label);
-        ContextCompat.startForegroundService(this, i);
+        ContextCompat.startForegroundService(this, TransferService.handOff(i));
         adapter.clearSelection();
         status.setText(already > 0
                 ? getString(R.string.download_queued_n_already, n, already)
@@ -1410,7 +1408,8 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         if (busy) return;
         final EditText input = new EditText(this);
         input.setHint(R.string.new_folder_hint);
-        String where = cwd.isEmpty() ? "/" : "/" + cwd;
+        final String parent = cwd;  // a poll can change cwd while the dialog is open
+        String where = parent.isEmpty() ? "/" : "/" + parent;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.new_folder_title)
                 .setMessage(getString(R.string.new_folder_in, where))
@@ -1424,7 +1423,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                     }
                     String rel;
                     try {
-                        rel = SafStore.normalize(cwd.isEmpty() ? name : cwd + "/" + name);
+                        rel = SafStore.normalize(parent.isEmpty() ? name : parent + "/" + name);
                     } catch (Exception ex) {
                         alert(getString(R.string.could_not_create_folder), ex.getMessage());
                         return;
@@ -2059,17 +2058,44 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             return;
         }
 
-        List<String> names = new ArrayList<>();
-        for (Uri u : uris) names.add(displayName(u));
+        // Asking about each file takes a few ms, so thousands would freeze the screen.
+        final long limit = maxFileBytes;
+        final int total = uris.size();
+        final CharSequence before = status.getText();
+        setBusy(true, getString(R.string.checking_files, 0, total));
+        io.execute(() -> {
+            List<String> names = new ArrayList<>();
+            List<Long> sizes = new ArrayList<>();
+            for (Uri u : uris) {
+                android.util.Pair<String, Long> info = TransferService.nameAndSize(this, u);
+                names.add(info.first);
+                sizes.add(info.second);
+                final int done = names.size();
+                if (done % 100 == 0) {
+                    ui.post(() -> status.setText(getString(R.string.checking_files, done, total)));
+                }
+            }
+            ui.post(() -> {
+                setBusy(false, before.toString());
+                if (isFinishing() || isDestroyed()) {  // no screen left to ask on
+                    Toast.makeText(getApplicationContext(), R.string.nothing_uploaded,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                onFilesChecked(uris, names, sizes, limit);
+            });
+        });
+    }
 
+    private void onFilesChecked(List<Uri> uris, List<String> names, List<Long> sizes, long limit) {
         // Refuse the whole batch up front if any file is over the server's cap,
         // rather than copying and streaming it only to be rejected.
-        if (maxFileBytes >= 0) {
+        if (limit >= 0) {
             StringBuilder tooBig = new StringBuilder();
             int over = 0;
             for (int k = 0; k < uris.size(); k++) {
-                long size = TransferService.contentSize(this, uris.get(k));
-                if (size > maxFileBytes) {
+                long size = sizes.get(k);
+                if (size > limit) {
                     if (over++ < 12) {
                         tooBig.append("• ").append(names.get(k))
                                 .append(" (").append(Fmt.size(size)).append(")\n");
@@ -2078,7 +2104,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             }
             if (over > 0) {
                 if (over > 12) tooBig.append("…and ").append(over - 12).append(" more\n");
-                tooBig.append("\n").append(getString(R.string.too_large_msg, Fmt.size(maxFileBytes)));
+                tooBig.append("\n").append(getString(R.string.too_large_msg, Fmt.size(limit)));
                 alert(getString(R.string.too_large_title), tooBig.toString());
                 status.setText(R.string.upload_blocked_too_large);
                 return;
@@ -2087,9 +2113,11 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
 
         // Uploads never replace anything: a name already used in this folder is
         // refused, and the rest go ahead.
-        List<Integer> clashes = Plans.uploadClashes(names, cwd, filePaths(), folders);
+        // Fixed here: a poll can change cwd while a dialog is open.
+        final String dir = cwd;
+        List<Integer> clashes = Plans.uploadClashes(names, dir, filePaths(), folders);
         if (clashes.isEmpty()) {
-            confirmUpload(uris, names);
+            confirmUpload(uris, names, dir);
             return;
         }
         final List<Uri> okUris = new ArrayList<>();
@@ -2109,7 +2137,7 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
             }
         }
         if (clashes.size() > 12) refused.append("…and ").append(clashes.size() - 12).append(" more\n");
-        String where = cwd.isEmpty() ? getString(R.string.root_folder_name) : "/" + cwd;
+        String where = dir.isEmpty() ? getString(R.string.root_folder_name) : "/" + dir;
         refused.append("\n").append(getString(clashes.size() == 1
                 ? R.string.not_uploaded_one : R.string.not_uploaded_n, where));
         new AlertDialog.Builder(this)
@@ -2118,31 +2146,31 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
                 .setPositiveButton(android.R.string.ok, null)
                 .setOnDismissListener(dlg -> {
                     if (okUris.isEmpty()) status.setText(R.string.nothing_uploaded);
-                    else confirmUpload(okUris, okNames);
+                    else confirmUpload(okUris, okNames, dir);
                 })
                 .show();
     }
 
-    /** Preview what will be uploaded into the current folder, then send it. */
-    private void confirmUpload(List<Uri> uris, List<String> names) {
+    /** Preview what will be uploaded into {@code dir}, then send it. */
+    private void confirmUpload(List<Uri> uris, List<String> names, String dir) {
         StringBuilder preview = new StringBuilder();
         for (int i = 0; i < names.size() && i < 15; i++) {
             preview.append("• ").append(names.get(i)).append("\n");
         }
         if (names.size() > 15) preview.append("…and ").append(names.size() - 15).append(" more");
 
-        String where = cwd.isEmpty() ? getString(R.string.root_folder_name) : "/" + cwd;
+        String where = dir.isEmpty() ? getString(R.string.root_folder_name) : "/" + dir;
         String message = getString(R.string.upload_msg, names.size()) + "\n"
                 + getString(R.string.upload_into_folder, where) + "\n\n" + preview;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.upload_title)
                 .setMessage(message)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.upload, (d, w) -> startUpload(uris))
+                .setPositiveButton(R.string.upload, (d, w) -> startUpload(uris, dir))
                 .show();
     }
 
-    private void startUpload(List<Uri> uris) {
+    private void startUpload(List<Uri> uris, String dir) {
         // Hand the picked files to the foreground service so the upload survives
         // the app going to the background.
         String[] arr = new String[uris.size()];
@@ -2152,13 +2180,9 @@ public class MainActivity extends AppCompatActivity implements FileAdapter.Liste
         Intent i = new Intent(this, TransferService.class)
                 .setAction(TransferService.ACTION_UPLOAD)
                 .putExtra(TransferService.EXTRA_URIS, arr)
-                .putExtra(TransferService.EXTRA_DEST_DIR, cwd);
-        ContextCompat.startForegroundService(this, i);
+                .putExtra(TransferService.EXTRA_DEST_DIR, dir);
+        ContextCompat.startForegroundService(this, TransferService.handOff(i));
         status.setText(getString(R.string.upload_queued, uris.size()));
-    }
-
-    private String displayName(Uri uri) {
-        return TransferService.displayName(this, uri);
     }
 
     // -- open the save folder (best effort) --

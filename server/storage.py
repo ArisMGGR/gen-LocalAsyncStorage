@@ -46,9 +46,10 @@ class BlobStore:
         buffered whole in memory.
         """
         target = self._abs(rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".part")
+        tmp_name = ""
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".part")
             with os.fdopen(fd, "wb") as fh:
                 yield fh
                 fh.flush()
@@ -57,12 +58,11 @@ class BlobStore:
         except BaseException:
             # Clean up the temp file on any failure so we don't leak .part files
             # and never commit a partial/invalid upload.
-            if os.path.exists(tmp_name):
+            if tmp_name and os.path.exists(tmp_name):
                 os.unlink(tmp_name)
             # Nor leave the folders made for it: the disk would hold a name the
             # manifest doesn't, and a later file of that name would be refused.
-            with contextlib.suppress(OSError):
-                self._prune_empty_parents(target.parent)
+            self._prune_empty_parents(target.parent)
             raise
         # Preserve the client's modification time so mtimes stay comparable.
         os.utime(target, (mtime, mtime))
@@ -92,13 +92,28 @@ class BlobStore:
         dst = self._abs(dst_rel)
         if not src.is_file():
             raise FileNotFoundError(f"no such file: {src_rel!r}")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(src, dst)
+        # On Windows _abs answers with the spelling already on disk, so a move that
+        # only changes a name's case must ask for the new spelling itself.
+        name = normalize_rel_path(dst_rel).rsplit("/", 1)[-1]
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dst.with_name(name))
+        except OSError:
+            self._prune_empty_parents(dst.parent)  # as staged_write does
+            raise
         self._prune_empty_parents(src.parent)
 
     def _prune_empty_parents(self, start: Path) -> None:
-        """Remove now-empty directories up to (but never including) the root."""
+        """Remove now-empty directories up to (but never including) the root.
+
+        Only tidying: the file itself is already moved or gone, so a folder that
+        can't be removed (in use on Windows, say) stays and nothing is raised.
+        """
         parent = start
-        while parent != self._root and parent.is_dir() and not any(parent.iterdir()):
-            parent.rmdir()
-            parent = parent.parent
+        with contextlib.suppress(OSError):
+            # A refused path may have got only some of its folders made.
+            while parent != self._root and not os.path.isdir(parent):
+                parent = parent.parent
+            while parent != self._root and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
